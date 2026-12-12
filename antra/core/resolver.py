@@ -52,6 +52,11 @@ _CLEAN_VERSION_RE = re.compile(
 _RESOLVE_GRACE_S = float(os.environ.get("ANTRA_RESOLVE_GRACE_S", "12"))
 
 
+# Search direct and mirror adapters together. Only the service breaks a quality tie.
+LOSSLESS_ORDER = {"tidal": 0, "tidal_mirror": 0, "hifi": 0,
+                  "qobuz": 1, "qobuz_mirror": 1, "apple": 2}
+
+
 class SourceResolver:
     """
     Waterfall resolver: iterates adapters in priority order and returns
@@ -486,6 +491,13 @@ class SourceResolver:
         excluded: set[str],
     ) -> list[BaseSourceAdapter]:
         base_order = self._build_resolve_order(excluded)
+        if self._best_depth():
+            # A pasted link identifies the recording, not a mandatory provider.
+            providers = [a for a in self.adapters if a.name in LOSSLESS_ORDER]
+            if providers:
+                return sorted((a for a in providers if a.name not in excluded),
+                              key=lambda a: LOSSLESS_ORDER[a.name])
+            return base_order
         rule = (getattr(track, "source_rule", None) or "").lower()
         service = getattr(track, "source_service", None)
 
@@ -654,7 +666,7 @@ class SourceResolver:
         track: Optional[TrackMetadata],
         adapter: BaseSourceAdapter,
     ) -> bool:
-        if track is None or not self._is_lossless_only_mode():
+        if track is None or self._best_depth() or not self._is_lossless_only_mode():
             return False
         source_service = (getattr(track, "source_service", None) or "").lower()
         source_rule = (getattr(track, "source_rule", None) or "").lower()
@@ -770,11 +782,16 @@ class SourceResolver:
         kb = self._lossless_sort_key(rb, adb, track)
 
         if self._best_depth():
-            # Probe unknown lossless masters before settling for CD quality.
-            def rank(r):
-                return 2 if (r.bit_depth or 0) >= 24 else int(not r.bit_depth)
-            if rank(ra) != rank(rb):
-                return rank(ra) - rank(rb)
+            # Unknown depth can still be hi-res. Try it before a known
+            # CD master. Prefer a documented rate over an unverified one.
+            def rank(r, adapter):
+                bits = r.bit_depth or 0
+                depth = bits if bits >= 24 else (23 if not bits else bits)
+                return (depth, r.sample_rate_hz or 0,
+                        -LOSSLESS_ORDER.get(adapter.name, 3),
+                        r.isrc_match, r.similarity_score, -adapter.priority)
+            left, right = rank(ra, ada), rank(rb, adb)
+            return (left > right) - (left < right)
 
         # Terms 0-3 (native source match, quality rank, source match, adapter
         # priority) are always comparable and keep their existing precedence.
@@ -1176,7 +1193,7 @@ class SourceResolver:
                     # Once we hold a lossless candidate, a mirror that is still silent
                     # after the grace period (a hang, not the usual 10-19s) is skipped
                     # rather than stalling the track for its full 35-45s timeout.
-                    if lossless_candidates:
+                    if lossless_candidates and not self._best_depth():
                         # Measured from the FIRST candidate, so waits do not stack per mirror.
                         _first_at.setdefault("t", time.monotonic())
                         left = max(0.0, _first_at["t"] + _RESOLVE_GRACE_S - time.monotonic())

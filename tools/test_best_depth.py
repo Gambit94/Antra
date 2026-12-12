@@ -13,6 +13,7 @@ from antra.core.resolver import SourceResolver
 from antra.sources.base import BaseSourceAdapter
 from antra.utils.organizer import LibraryOrganizer
 from antra.utils.runtime import get_ffmpeg_exe
+from tools.test_source_order import SourceOrder  # Include offline comparisons in desktop CI.
 
 
 class Mirror(BaseSourceAdapter):
