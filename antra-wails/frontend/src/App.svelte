@@ -230,7 +230,7 @@
     deezer_bf_secret: '',
     output_format: 'lossless',
     max_retries: 3,
-    library_mode: 'smart_dedup',
+    library_mode: 'full_albums',
     prefer_explicit: true,
     folder_structure: 'standard',
     album_folder_structure: 'standard',
@@ -1947,7 +1947,12 @@
       } else if (!config.output_format || /^(auto|source|flac|lossless)/.test(config.output_format)) {
         config.output_format = 'lossless';
       }
-      if (previousFormat !== config.output_format) await SaveConfig(config);
+      // Migrate existing desktop configs too, including Smart Dedup from upstream.
+      const previousMode = config.library_mode;
+      config.library_mode = 'full_albums';
+      if (previousMode !== config.library_mode || previousFormat !== config.output_format) {
+        await SaveConfig(config);
+      }
       if (!config.max_retries || config.max_retries < 1) {
         config.max_retries = 3;
       }
@@ -1962,9 +1967,6 @@
       config.sources_enabled = [];
       if (typeof config.soulseek_seed_after_download !== 'boolean') {
         config.soulseek_seed_after_download = false;
-      }
-      if (!config.library_mode) {
-        config.library_mode = 'smart_dedup';
       }
       // DMX-5: an absent or unrecognised value shows as Skip, which is also
       // what the backend falls back to — the UI must never claim another mode.
@@ -7776,22 +7778,10 @@
       <!-- Library Mode -->
       <div data-setting="library_mode" class="field" style="border-top: 1px solid rgba(255,255,255,0.05); padding-top: 16px;">
         <p style="font-size: 13px; font-weight: 600; margin: 0 0 0;">{$t('folder.library_mode')}</p>
-        <div style="display: flex; flex-direction: column; gap: 12px; margin-top: 8px;">
-          <label style="display: flex; align-items: flex-start; gap: 8px; font-weight: normal; cursor: pointer;">
-            <input type="radio" value="smart_dedup" bind:group={config.library_mode} style="margin-top: 2px;" />
-            <div>
-              {$t('folder.smart_dedup')} <span style="font-size: 11px; opacity: 0.6; margin-left: 4px;">{$t('folder.default_skip_if_already_in_library')}</span>
-              <p style="font-size: 11px; color: #555; margin: 4px 0 0;">{$t('folder.saves_storage_if_a_track_was_downloaded')}</p>
-            </div>
-          </label>
-          <label style="display: flex; align-items: flex-start; gap: 8px; font-weight: normal; cursor: pointer;">
-            <input type="radio" value="full_albums" bind:group={config.library_mode} style="margin-top: 2px;" />
-            <div>
-              {$t('folder.full_albums')} <span style="font-size: 11px; opacity: 0.6; margin-left: 4px;">{$t('folder.each_album_complete_allows_cross_album')}</span>
-              <p style="font-size: 11px; color: #555; margin: 4px 0 0;">{$t('folder.every_album_folder_is_always_complete_a')}</p>
-            </div>
-          </label>
-        </div>
+        <p style="margin: 6px 0 0;">{$t('folder.full_albums')}</p>
+        <p style="font-size: 12px; opacity: 0.75; margin: 4px 0 0;">
+          Skip verified tracks within the same album. Keep separate copies on other albums and discs.
+        </p>
       </div>
 
       <!-- v2.0.0 DMX-5 — what happens when the file is already there -->

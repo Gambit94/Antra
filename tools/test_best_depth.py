@@ -104,6 +104,67 @@ class BestDepth(unittest.TestCase):
         self.check_result(self.engine(first, bad).download_track(song()), 16)
         self.assertEqual((first.calls, bad.calls), (1, 2))
 
+    def test_same_recording_on_three_releases(self):
+        self.org = LibraryOrganizer(self.tmp.name, full_albums=True)
+        src = Mirror("one", 24, self.data[24])
+        engine = self.engine(src)
+        albums = ["Offline", "Offline (Deluxe)", "Greatest Hits"]
+        paths = set()
+        for expected in (DownloadStatus.COMPLETED, DownloadStatus.SKIPPED):
+            for album in albums:
+                t = song()
+                t.album, t.track_number, t.request_kind = album, 1, "album"
+                result = engine.download_track(t)
+                self.assertEqual(result.status, expected, result.error_message)
+                paths.add(result.file_path)
+            self.org = LibraryOrganizer(self.tmp.name, full_albums=True)
+            engine = self.engine(src)
+        self.assertEqual(len(paths), 3)
+        self.assertEqual(src.calls, 3)
+
+    def test_numbered_paths_reused_across_discs_and_releases(self):
+        self.org = LibraryOrganizer(self.tmp.name, full_albums=True, flat_library_root=True,
+                                    album_track_filename_template="{title}")
+        src = Mirror("one", 16, self.data[16])
+        engine = self.engine(src)
+        slots = [("Studio", 1, 1), ("Collection", 1, 1),
+                 ("Collection", 2, 1), ("Collection", 2, 2)]
+        saved = {}
+        for expected in (DownloadStatus.COMPLETED, DownloadStatus.SKIPPED):
+            for slot in slots:
+                t = song()
+                t.request_kind = "album"
+                t.album, t.disc_number, t.track_number = slot
+                result = engine.download_track(t)
+                self.assertEqual(result.status, expected, result.error_message)
+                self.assertEqual(saved.setdefault(slot, result.file_path), result.file_path)
+        self.assertEqual(len(set(saved.values())), 4)
+        self.assertEqual(src.calls, 4)
+
+    def test_alac_same_title_different_release_barcodes(self):
+        self.org = LibraryOrganizer(self.tmp.name, full_albums=True)
+        src = Mirror("one", 16, self.data[16])
+        engine = self.engine(src)
+        engine.cfg.output_format = "alac"
+        for expected in (DownloadStatus.COMPLETED, DownloadStatus.SKIPPED):
+            for barcode in ("123456789012", "123456789013"):
+                t = song()
+                t.request_kind, t.track_number, t.upc = "album", 1, barcode
+                result = engine.download_track(t)
+                self.assertEqual(result.status, expected, result.error_message)
+        self.assertEqual(src.calls, 2)
+        self.assertEqual(len(list(Path(self.tmp.name).rglob("*.m4a"))), 2)
+
+    def test_legacy_global_index_cannot_skip_album_tracks(self):
+        src = Mirror("one", 16, self.data[16])
+        engine = self.engine(src)
+        self.assertEqual(engine.download_track(song()).status, DownloadStatus.COMPLETED)
+        t = song()
+        t.request_kind, t.album = "album", "Compilation"
+        self.assertEqual(engine.download_track(t).status, DownloadStatus.COMPLETED)
+        self.assertEqual(engine.download_track(t).status, DownloadStatus.SKIPPED)
+        self.assertEqual(src.calls, 2)
+
     def test_parallel_skip(self):
         src = Mirror("one", 16, self.data[16])
         engine = self.engine(src)

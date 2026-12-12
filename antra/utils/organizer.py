@@ -445,7 +445,8 @@ class LibraryOrganizer:
         # tag_only is skip for DOWNLOAD purposes — it never re-downloads a track
         # skip would have found (v2.0.0 DMX-5). Whether the found file is also
         # re-tagged is decided separately by retag_target().
-        if self.conflict_behavior in ("skip", "tag_only") and not self.full_albums:
+        if (self.conflict_behavior in ("skip", "tag_only") and not self.full_albums
+                and track.request_kind != "album"):
             for key in self._track_identity_keys(track):
                 existing = self._identity_index.get(key)
                 if existing and os.path.exists(existing):
@@ -910,9 +911,15 @@ class LibraryOrganizer:
             ):
                 return folder / stem
             counter = 2
-            while any(os.path.exists(extended_path(str(folder / f"{stem} ({counter}){ext}"))) for ext in SUPPORTED_AUDIO_EXTENSIONS):
+            while True:
+                numbered = folder / f"{stem} ({counter})"
+                occupied = [Path(str(numbered) + ext) for ext in SUPPORTED_AUDIO_EXTENSIONS
+                            if os.path.exists(extended_path(str(numbered) + ext))]
+                # A previous run may have placed this release in a numbered
+                # slot. Reuse it instead of creating another copy on every run.
+                if not occupied or any(self._file_matches_track_identity(track, p) for p in occupied):
+                    return numbered
                 counter += 1
-            return folder / f"{stem} ({counter})"
 
         candidate = folder / stem
         if not any(os.path.exists(extended_path(str(folder / f"{stem}{ext}"))) for ext in SUPPORTED_AUDIO_EXTENSIONS):
@@ -1225,6 +1232,30 @@ class LibraryOrganizer:
             return False
         return self._isrcs_disagree(track, self._known_isrc_for_path(existing))
 
+    @staticmethod
+    def _release_fields(album, upc, disc, number):
+        # Keep Unicode and edition qualifiers. The looser title/artist keys
+        # deliberately discard punctuation and cannot distinguish releases.
+        title = " ".join(unicodedata.normalize("NFC", album or "").casefold().split())
+        barcode = re.sub(r"\D", "", str(upc or "")).lstrip("0")
+        return {
+            "album": title if title != "unknown album" else "",
+            "barcode": barcode,
+            "disc": str(disc or 1) if disc or number else "",
+            "slot": str(number or ""),
+        }
+
+    def _different_release_slot(self, track, keys):
+        if not self.full_albums and track.request_kind != "album":
+            return False
+        requested = self._release_fields(track.album, track.upc, track.disc_number, track.track_number)
+        for key in keys:
+            if key.startswith("release:"):
+                _, field, value = key.split(":", 2)
+                if requested.get(field) and requested[field] != value:
+                    return True
+        return False
+
     def _file_matches_track_identity(self, track: TrackMetadata, path: Path) -> bool:
         """Return True only when an existing file is the same logical track.
 
@@ -1238,6 +1269,8 @@ class LibraryOrganizer:
             logger.debug(f"Could not inspect existing file identity for {path}: {e}")
             return False
         if self._isrcs_disagree(track, self._isrc_from_identity_keys(existing_keys)):
+            return False
+        if self._different_release_slot(track, existing_keys):
             return False
         return bool(existing_keys.intersection(self._track_identity_keys(track)))
 
@@ -1269,6 +1302,8 @@ class LibraryOrganizer:
             # Two catalogue ISRCs that disagree are proof, and they
             # outrank the fuzzy title keys below - which a live or
             # acoustic re-cut shares with the studio version.
+            return True
+        if self._different_release_slot(track, existing_keys):
             return True
         return not existing_keys.intersection(self._track_identity_keys(track))
 
@@ -1436,6 +1471,11 @@ class LibraryOrganizer:
             if title_key and canonical:
                 keys.append(f"title_artists:{title_key}:{canonical}")
 
+        # Negative evidence only. These keys are never included in the
+        # requested recording keys, so album membership alone cannot match.
+        if keys:
+            fields = self._release_fields(album, upc, disc_number, track_number)
+            keys.extend(f"release:{field}:{value}" for field, value in fields.items() if value)
         return list(dict.fromkeys(keys))
 
     @staticmethod

@@ -766,6 +766,8 @@ class FileTagger:
             audio["----:com.apple.iTunes:SPOTIFYID"] = [MP4FreeForm(track.spotify_id.encode("utf-8"))]
         if track.isrc and self._want("isrc"):
             audio["----:com.apple.iTunes:ISRC"] = [MP4FreeForm(track.isrc.encode("utf-8"))]
+        if track.upc and self._want("barcode"):
+            audio["----:com.apple.iTunes:BARCODE"] = [MP4FreeForm(str(track.upc).encode("utf-8"))]
         if self._want("advisory"):
             # v2.0.0 ADV-1 (issue #43) — ITUNESADVISORY. None means no source
             # stated it, and no atom is written; see ADVISORY_EXPLICIT above.
