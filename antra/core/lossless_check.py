@@ -32,8 +32,8 @@ def verified_depth(path, expected_ms=None, target=None, samples=None):
     exe = get_ffmpeg_exe()
     if not exe:
         raise RuntimeError("FFmpeg is required for lossless verification")
-    args = [exe, "-nostdin", "-v", "error", "-xerror", "-progress", "pipe:2",
-            "-i", os.path.abspath(path), "-map", "0:a:0", "-f", "null", "-"]
+    args = [exe, "-nostdin", "-v", "error", "-xerror", "-nostats",
+            "-i", os.path.abspath(path), "-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "framecrc", "pipe:2"]
     if samples is not None:
         # Collect a bounded mono excerpt during the same full verification decode.
         start = max(0, length / 2 - 90)
@@ -44,8 +44,11 @@ def verified_depth(path, expected_ms=None, target=None, samples=None):
         capture_output=True, timeout=max(120, length * 2),
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    times = re.findall(rb"^out_time_us=(\d+)", proc.stderr, re.M)
-    if proc.returncode or not times or int(times[-1]) / 1e6 < length - 0.05:
+    # FFmpeg 6 reports the start of the last packet as progress. Count
+    # decoded PCM samples instead, independent of the final packet size.
+    frames = re.findall(rb"^0,\s*-?\d+,\s*-?\d+,\s*(\d+),", proc.stderr, re.M)
+    decoded = sum(map(int, frames)) / info.sample_rate
+    if proc.returncode or not frames or decoded < length - 0.05:
         raise ValueError("Incomplete or corrupt audio stream")
     if samples is not None:
         samples.append(proc.stdout)

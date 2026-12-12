@@ -124,8 +124,8 @@ func TestQueueCrashWithoutFinishIsAlsoInterrupted(t *testing.T) {
 	}
 }
 
-func TestQueueFinishRemovesCompletedAndFailed(t *testing.T) {
-	for _, status := range []string{"completed", "failed"} {
+func TestQueueFinishRemovesCompleted(t *testing.T) {
+	for _, status := range []string{"completed"} {
 		dir := t.TempDir()
 		q := reopen(t, dir)
 		a := mustAdd(t, q, "https://open.spotify.com/album/a")
@@ -142,14 +142,14 @@ func TestQueueFinishRemovesCompletedAndFailed(t *testing.T) {
 	}
 }
 
-func TestQueueStopRemovesJobAndPauses(t *testing.T) {
+func TestQueueStopRetainsJobAndPauses(t *testing.T) {
 	q := reopen(t, t.TempDir())
 	a := mustAdd(t, q, "https://open.spotify.com/album/a")
 	mustAdd(t, q, "https://open.spotify.com/album/b")
 	q.claimNext(false)
 	q.finish(a.ID, "cancelled", false)
 	s := q.snapshot()
-	if len(s.Items) != 1 || !s.Paused {
+	if len(s.Items) != 2 || !s.Paused || s.Items[0].State != QueueStateFailed {
 		t.Fatalf("Stop result = %+v", s)
 	}
 	if _, ok := q.claimNext(false); ok {
@@ -157,13 +157,13 @@ func TestQueueStopRemovesJobAndPauses(t *testing.T) {
 	}
 }
 
-func TestQueueStopOnLastJobLeavesQueueUnpaused(t *testing.T) {
+func TestQueueStopOnLastJobIsResumable(t *testing.T) {
 	q := reopen(t, t.TempDir())
 	a := mustAdd(t, q, "https://open.spotify.com/album/a")
 	q.claimNext(false)
 	q.finish(a.ID, "cancelled", false)
-	if s := q.snapshot(); s.Paused || len(s.Items) != 0 {
-		t.Fatalf("an empty queue must not stay paused: %+v", s)
+	if s := q.snapshot(); !s.Paused || len(s.Items) != 1 {
+		t.Fatalf("stopped job must remain paused: %+v", s)
 	}
 }
 
@@ -353,4 +353,24 @@ func TestQueueCapacity(t *testing.T) {
 	if _, err := q.addURLs([]string{"https://x.com/over"}, ""); err == nil {
 		t.Fatal("queue accepted a job beyond its cap")
 	}
+}
+
+func TestQueueFailedImportRecovery(t *testing.T) {
+	dir := t.TempDir()
+	q := reopen(t, dir)
+	a, err := q.addImport(testImportPayload, "Mix", 1)
+	if err != nil { t.Fatal(err) }
+	b := mustAdd(t, q, "https://tidal.com/album/17")
+	q.claimNext(false)
+	q.finish(a.ID, "failed", false)
+	if next, ok := q.claimNext(false); !ok || next.ID != b.ID { t.Fatal("failure blocked queue") }
+	q.finish(b.ID, "completed", false)
+	if _, ok := q.claimNext(false); ok { t.Fatal("failure retried automatically") }
+	q = reopen(t, dir)
+	if got, err := q.readImportPayload(a.ID); err != nil || got != testImportPayload { t.Fatal("lost payload") }
+	if it, ok := q.retry(a.ID, false); !ok || it.Attempts != 2 || it.LastFailure == "" { t.Fatal("retry unavailable") }
+	q.finish(a.ID, "completed", false)
+	if len(reopen(t, dir).snapshot().Items) != 0 { t.Fatal("successful retry remained") }
+	if !failedResult(map[string]interface{}{"type":"playlist_summary","failed":float64(1)}) ||
+		failedResult(map[string]interface{}{"type":"playlist_summary","failed":float64(0)}) { t.Fatal("partial result") }
 }

@@ -262,8 +262,6 @@ func (a *App) GetConfig() Config {
 		cfg.DownloadPath = filepath.Join(userProfile, "Music")
 		cfg.MaxRetries = 3
 		cfg.AppleStorefront = "us"
-		cfg.QobuzAppID = "285473059"
-		cfg.DeezerBFSecret = "g4el58wc0zvf9na1"
 		cfg.TidalAuthMode = "session_json"
 		cfg.TidalTokenType = "Bearer"
 		cfg.FolderStructure = "standard"
@@ -319,12 +317,6 @@ func (a *App) GetConfig() Config {
 	if cfg.AppleStorefront == "" {
 		cfg.AppleStorefront = "us"
 	}
-	if cfg.QobuzAppID == "" {
-		cfg.QobuzAppID = "285473059"
-	}
-	if cfg.DeezerBFSecret == "" {
-		cfg.DeezerBFSecret = "g4el58wc0zvf9na1"
-	}
 	if cfg.TidalAuthMode == "" {
 		cfg.TidalAuthMode = "session_json"
 	}
@@ -378,12 +370,6 @@ func (a *App) SaveConfig(cfg Config) error {
 	}
 	if cfg.AppleStorefront == "" {
 		cfg.AppleStorefront = "us"
-	}
-	if cfg.QobuzAppID == "" {
-		cfg.QobuzAppID = "285473059"
-	}
-	if cfg.DeezerBFSecret == "" {
-		cfg.DeezerBFSecret = "g4el58wc0zvf9na1"
 	}
 	if cfg.TidalAuthMode == "" {
 		cfg.TidalAuthMode = "session_json"
@@ -662,6 +648,7 @@ func (a *App) startBackendProcess(
 	a.attachActiveDownload(cancel, cmd)
 
 	go func() {
+		partial := false
 		scanner := bufio.NewScanner(stdout)
 		// Large playlist metadata events can exceed Scanner's default 64 KiB cap.
 		// Raise it so 1000+ track payloads still reach the frontend intact.
@@ -703,6 +690,7 @@ func (a *App) startBackendProcess(
 			// Parse JSON line and re-emit via Wails
 			var payload map[string]interface{}
 			if err := json.Unmarshal([]byte(line), &payload); err == nil {
+				partial = partial || failedResult(payload)
 				// issue #75 — swap the filesystem paths for an opaque id before
 				// this reaches the webview. See playlist_orphans.go.
 				if payload["type"] == "playlist_orphans" {
@@ -734,7 +722,7 @@ func (a *App) startBackendProcess(
 		status := "completed"
 		if ctx.Err() == context.Canceled {
 			status = "cancelled"
-		} else if scanErr != nil || err != nil {
+		} else if partial || scanErr != nil || err != nil {
 			status = "failed"
 		}
 

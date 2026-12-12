@@ -202,3 +202,14 @@ func (a *App) runQueueItem(it QueueItem) error {
 	}
 	return nil
 }
+
+// RetrySavedJob leaves every other failed selection untouched.
+func (a *App) RetrySavedJob(id string) bool {
+	it, ok := a.dq().retry(id, a.backendBusy())
+	if !ok {
+		return false
+	}
+	err := a.runQueueItem(it)
+	a.emitQueueChanged()
+	return err == nil
+}

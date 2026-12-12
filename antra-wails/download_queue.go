@@ -51,6 +51,7 @@ const (
 
 	QueueStateQueued  = "queued"
 	QueueStateRunning = "running"
+	QueueStateFailed  = "failed"
 )
 
 // QueueItem is one download job waiting for, or holding, the backend process.
@@ -63,6 +64,8 @@ type QueueItem struct {
 	State       string   `json:"state"`
 	AddedAt     string   `json:"added_at"`
 	Interrupted bool     `json:"interrupted,omitempty"`
+	LastFailure string   `json:"last_failure,omitempty"`
+	Attempts    int      `json:"attempts,omitempty"`
 }
 
 // QueueSnapshot is what the frontend renders.
@@ -238,7 +241,9 @@ func (q *downloadQueue) load() {
 		if it.State == QueueStateRunning {
 			it.Interrupted = true
 		}
-		it.State = QueueStateQueued
+		if it.State != QueueStateFailed {
+			it.State = QueueStateQueued
+		}
 		if it.Interrupted {
 			interrupted = append(interrupted, it)
 		} else {
@@ -510,6 +515,12 @@ func (q *downloadQueue) setPaused(p bool) {
 	defer q.mu.Unlock()
 	q.paused = p
 	if !p {
+		for i := range q.items {
+			if q.items[i].State == QueueStateFailed {
+				q.items[i].State = QueueStateQueued
+			}
+		}
+		q.saveLocked()
 		q.restored = false
 	}
 }
@@ -547,6 +558,7 @@ func (q *downloadQueue) claimLocked(i int) (QueueItem, bool) {
 	for ; i < len(q.items); i++ {
 		if q.items[i].State == QueueStateQueued {
 			q.items[i].State = QueueStateRunning
+			q.items[i].Attempts++
 			q.runningID = q.items[i].ID
 			q.saveLocked()
 			return q.items[i], true
@@ -570,20 +582,48 @@ func (q *downloadQueue) unclaim(id string) {
 	q.saveLocked()
 }
 
-// finish records how the running job's process ended. A job that completed,
-// failed or was stopped by the user leaves the queue; Stop also pauses, since
-// someone pressing Stop means "stop", not "start the next one". When the app
-// itself is shutting down the item is deliberately kept, still marked running,
-// so the next launch sees it as interrupted.
+// Never consume a failed job in the automatic advance loop. The user can
+// retry a specific job later, including its original selected tracks.
+func (q *downloadQueue) retry(id string, busy bool) (QueueItem, bool) {
+	q.load()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	i := q.indexLocked(id)
+	if i < 0 || busy || q.runningID != "" || q.items[i].State != QueueStateFailed {
+		return QueueItem{}, false
+	}
+	q.items[i].State = QueueStateQueued
+	return q.claimLocked(i)
+}
+
+func failedResult(event map[string]interface{}) bool {
+	if event["type"] == "error" || event["name"] == "track_failed" {
+		return true
+	}
+	if event["type"] != "playlist_summary" {
+		return false
+	}
+	failed, _ := event["failed"].(float64)
+	message, _ := event["error"].(string)
+	return failed > 0 || message != ""
+}
+
 func (q *downloadQueue) finish(id, status string, shuttingDown bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if id == "" || shuttingDown {
 		return
 	}
-	q.removeLocked(id)
-	if status == "cancelled" {
-		q.paused = true
+	if i := q.indexLocked(id); i >= 0 && status != "completed" {
+		q.runningID = ""
+		q.items[i].State = QueueStateFailed
+		q.items[i].LastFailure = time.Now().UTC().Format(time.RFC3339)
+		q.items[i].Interrupted = status == "cancelled"
+		if status == "cancelled" {
+			q.paused = true
+		}
+	} else {
+		q.removeLocked(id)
 	}
 	if len(q.items) == 0 {
 		q.paused = false

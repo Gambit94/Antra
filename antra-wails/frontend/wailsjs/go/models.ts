@@ -421,6 +421,8 @@ export namespace main {
 	    state: string;
 	    added_at: string;
 	    interrupted?: boolean;
+	    last_failure?: string;
+	    attempts?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new QueueItem(source);
@@ -436,6 +438,8 @@ export namespace main {
 	        this.state = source["state"];
 	        this.added_at = source["added_at"];
 	        this.interrupted = source["interrupted"];
+	        this.last_failure = source["last_failure"];
+	        this.attempts = source["attempts"];
 	    }
 	}
 	export class QueueSnapshot {

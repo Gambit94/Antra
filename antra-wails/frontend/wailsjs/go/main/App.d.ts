@@ -141,3 +141,5 @@ export function ValidateKey(arg1:string):Promise<main.KeyInfoResult>;
 export function ValidateTidalAuth():Promise<string>;
 
 export function WriteFile(arg1:string,arg2:string):Promise<void>;
+
+export function RetrySavedJob(arg1:string):Promise<boolean>;

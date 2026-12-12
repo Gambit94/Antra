@@ -281,3 +281,7 @@ export function ValidateTidalAuth() {
 export function WriteFile(arg1, arg2) {
   return window['go']['main']['App']['WriteFile'](arg1, arg2);
 }
+
+export function RetrySavedJob(arg1) {
+  return window['go']['main']['App']['RetrySavedJob'](arg1);
+}

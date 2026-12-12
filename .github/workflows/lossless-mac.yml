@@ -43,6 +43,7 @@ jobs:
         working-directory: antra-wails
         run: |
           wails build -clean -tags webkit2_41
+          go test -tags webkit2_41 -run "^TestQueue" .
           test -x build/bin/Antra
           tar -C build/bin -czf ../Antra-Linux-x86_64.tar.gz Antra
       - uses: actions/upload-artifact@v4
@@ -55,6 +56,7 @@ jobs:
         working-directory: antra-wails
         run: |
           wails build -clean
+          go test -run "^TestQueue" .
           ditto -c -k --keepParent build/bin/Antra.app ../Antra-Lossless-Mac.zip
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
@@ -71,7 +73,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r ../../requirements-desktop.txt
       - run: npm ci --no-audit
+      # Upstream mutation fixtures use Windows newlines in their literal matches.
+      - run: python -c "from pathlib import Path; p=Path('src/App.svelte'); p.write_bytes(p.read_text().replace('\n','\r\n').encode())"
       - name: Interface regression tests
         run: |
           failed=0
