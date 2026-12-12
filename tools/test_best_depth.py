@@ -71,6 +71,36 @@ class BestDepth(unittest.TestCase):
         self.assertEqual(verified_depth(result.file_path), bits)
         self.assertEqual(len(list(Path(self.tmp.name).rglob("*.flac"))), 1)
 
+    def test_manual_version_review(self):
+        from antra.core.versions import review
+        from mutagen.flac import FLAC
+        root = Path(self.tmp.name).resolve()
+        def run(action, **kwargs):
+            return review(root, dict(action=action, **kwargs), root / ".settings")
+
+        for bits in [16, 24]:
+            path = root / f"{bits}.flac"
+            path.write_bytes(self.data[bits])
+            tags = FLAC(path)
+            tags["isrc"] = "USAAA1234567"
+            tags["album"] = f"Album {bits}"
+            tags.save()
+        playlist = root / "Road.m3u8"
+        playlist.write_bytes(b"#EXTM3U\n24.flac\n16.flac\n24.flac\n")
+        original = {p:p.read_bytes() for p in root.iterdir() if p.is_file()}
+        group = run("scan")["groups"][0]
+        self.assertEqual([r["bits"] for r in group["copies"]], [24, 16])
+        self.assertTrue(all(p.read_bytes() == data for p,data in original.items()))
+        with self.assertRaises(ValueError):
+            run("keep", id="stale", index=0)
+        for i in (1, 0):
+            result = run("keep", id=group["id"], index=i)
+            self.assertEqual(result["groups"], [])
+            self.assertTrue(result["undo"])
+            self.assertEqual(playlist.read_text().splitlines()[1:], [group["copies"][i]["path"]] * 3)
+            run("undo")
+            self.assertTrue(all(p.read_bytes() == data for p,data in original.items()))
+
     def test_album_codec_lock(self):
         for bits in (16, 24):
             with self.subTest(bits=bits):

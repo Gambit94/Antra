@@ -143,3 +143,4 @@ export function ValidateTidalAuth():Promise<string>;
 export function WriteFile(arg1:string,arg2:string):Promise<void>;
 
 export function RetrySavedJob(arg1:string):Promise<boolean>;
+export function ReviewVersions(arg1:string):Promise<string>;

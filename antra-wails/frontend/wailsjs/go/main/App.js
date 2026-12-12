@@ -285,3 +285,7 @@ export function WriteFile(arg1, arg2) {
 export function RetrySavedJob(arg1) {
   return window['go']['main']['App']['RetrySavedJob'](arg1);
 }
+
+export function ReviewVersions(arg1) {
+  return window['go']['main']['App']['ReviewVersions'](arg1);
+}

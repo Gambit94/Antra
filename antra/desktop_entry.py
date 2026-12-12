@@ -23,7 +23,18 @@ def tidal_library(args):
 
 
 if __name__ == "__main__":
-    if "--tidal-library" in sys.argv[1:]:
+    if "--review-versions" in sys.argv[1:]:
+        try:
+            from antra.core.versions import review
+            cfg = Path(sys.argv[sys.argv.index("--config") + 1])
+            directory = json.loads(cfg.read_text(encoding="utf-8"))["download_path"]
+            if not directory or not Path(directory).expanduser().is_absolute():
+                raise ValueError("Choose an absolute music folder in Settings.")
+            result = review(directory, json.load(sys.stdin), cfg.resolve().parent)
+        except Exception as exc:
+            result = {"error": str(exc)}
+        print(json.dumps(result), flush=True)
+    elif "--tidal-library" in sys.argv[1:]:
         print(json.dumps(tidal_library(sys.argv[1:])), flush=True)
     else:
         from antra.json_cli import main

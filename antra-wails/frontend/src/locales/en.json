@@ -1296,6 +1296,9 @@
     "add_music_to_your_collection": "Add music to your collection",
     "paste_tidal_spotify_apple_music_or": "Paste TIDAL, Spotify, Apple Music or other music links, one per line…",
     "music_links": "Music links",
-    "skip_verified": "Skip verified tracks within the same album. Keep separate copies on other albums and discs."
+    "skip_verified": "Skip verified tracks within the same album. Keep separate copies on other albums and discs.",
+    "versions": "Versions",
+    "unresolved": "Unfinished link previews",
+    "storage_error": "Could not save unfinished links on this device."
   }
 }

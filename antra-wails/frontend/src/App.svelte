@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Versions from './Versions.svelte';
   import { onMount, tick } from 'svelte';
   import { GetAppVersion, GetConfig, SaveConfig, PickDirectory, RetryTrackDownload, CancelDownload, GetHistory, AddHistory, ClearHistory, ValidateTidalAuth, StartTidalOAuthLogin, StartAppleBrowserLogin, StartAmazonBrowserLogin, ConfirmAmazonLogin, CaptureSpDC } from '../wailsjs/go/main/App.js';
   import { ExportPlaylist, SaveActivityLog, PreviewTrack, PreviewAlbum, PickPlaylistFile } from '../wailsjs/go/main/App.js';
@@ -2980,7 +2981,7 @@
   }
 
   // Tab mode
-  let activeTab: 'library' | 'url' | 'artist' | 'discover' = 'url';
+  let activeTab: 'library' | 'url' | 'artist' | 'discover' | 'versions' = 'url';
   let searchQuery = '';
 
   // Discovery variables
@@ -4040,6 +4041,23 @@
       () => PreviewTrack(t.isrc || '', t.title || '', t.artist || ''));
   }
 
+  // Preview requests have no queue item yet. Remember incomplete lookups
+  // independently so reopening the app never silently starts a download.
+  const recoveryKey = 'antra.unresolvedLinks.v1';
+  let savedLinks: string[][] = [];
+  try {
+    const saved = JSON.parse(localStorage.getItem(recoveryKey) || '[]');
+    if (Array.isArray(saved)) savedLinks = saved.filter(row => Array.isArray(row) && row.length &&
+      row.every(url => typeof url === 'string' && /^(https?:|apple-music:)\/\//.test(url)));
+  } catch {}
+  function rememberLinks(links: string[], keep: boolean) {
+    const key = JSON.stringify(links);
+    savedLinks = savedLinks.filter(row => JSON.stringify(row) !== key);
+    if (keep) savedLinks = [links, ...savedLinks];
+    try { localStorage.setItem(recoveryKey, JSON.stringify(savedLinks)); }
+    catch { addLog('warning', tr('desktop.storage_error')); }
+  }
+
   // Resolve one link and show it; extraUrls are held for the queue.
   async function loadReleasePreview(url: string, extraUrls: string[] = []) {
     if (!hasOwnCredential) { promptSignIn(); return; }
@@ -4051,6 +4069,7 @@
     previewReleaseUrl = url;
     previewQueuedUrls = extraUrls;
     previewReleaseLoading = true;
+    rememberLinks([url, ...extraUrls], true);
     previewStop();
 
     let raw = '';
@@ -4074,6 +4093,7 @@
     if (parsed && parsed.unsupported) {
       const all = [url, ...extraUrls];
       clearReleasePreview();
+      rememberLinks(all, false);
       await enqueueUrls(all);   // queue_job_started resets the view, as for any link
       return;
     }
@@ -4083,6 +4103,7 @@
       return;
     }
 
+    rememberLinks([url, ...extraUrls], false);
     previewRelease = parsed;
     previewReleaseId = parsed.preview_id || '';
     // Everything ticked to begin with: the common answer is "yes, all of it",
@@ -4099,6 +4120,7 @@
     const indices = Array.from(previewSelected).sort((a, b) => a - b);
     const title = previewRelease.title || '';
     const extra = previewQueuedUrls;
+    const originalUrl = previewReleaseUrl;
     const id = previewReleaseId;
     // Cleared before the call so the live tracklist is what the user watches.
     // The view itself is reset by queue_job_started, NOT here: while something is
@@ -4109,6 +4131,7 @@
       const res = await EnqueuePreviewSelection(id, indices, title);
       if (!res.started) addLog('info', `Added "${title}" to the queue (position ${res.position})`);
     } catch (err) {
+      rememberLinks([originalUrl, ...extra], true);
       addLog('error', `Could not start that download: ${err}`);
       return;
     }
@@ -4987,11 +5010,18 @@
       <button class="rail-link"   title="{$t('desktop.history')}" on:click={openHistory}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4v6h6M3 10a9 9 0 1 1 1 7m8-10v5l3 2"/></svg><span>{$t('desktop.history')}</span></button>
       <button class="rail-link"   title="{$t('desktop.analyzer')}" on:click={() => showAnalyzer = true}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10v4m4-8v12m5-16v20m5-15v10m4-7v4"/></svg><span>{$t('desktop.analyzer')}</span></button>
       <button class="rail-link"   title="{$t('desktop.availability')}" on:click={() => { showAvailability = true; availabilityResult = null; availabilityError = ''; }}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zM8 12l3 3 5-6"/></svg><span>{$t('desktop.availability')}</span></button>
+      <button class="rail-link" aria-current={activeTab === 'versions' ? 'page' : undefined} on:click={() => activeTab = 'versions'}>
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M3 7h14v14H3zM7 3h14v14M13 14a3 3 0 1 1-6 0 3 3 0 1 1 6 0z"/></svg>
+        <span>{$t('desktop.versions')}</span>
+      </button>
       <div class="rail-section rail-bottom">{$t('desktop.preferences')}</div>
       <button class="rail-link"   title="{$t('desktop.folders')}" on:click={openFolderSettings}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h7l2 3h9v12H3zM9 14h6m-3-3v6"/></svg><span>{$t('desktop.folders')}</span></button>
       <button class="rail-link"   title="{$t('desktop.appearance')}" on:click={() => showThemes = true}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18zm0 0v18m3-15v12m3-10v8"/></svg><span>{$t('desktop.appearance')}</span></button>
       <button class="rail-link" bind:this={settingsButtonEl}  title="{$t('desktop.settings')}" on:click={openSettings}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h6m4 0h8M3 17h11m4 0h3M9 5h4v4H9zm5 10h4v4h-4z"/></svg><span>{$t('desktop.settings')}</span></button>
     </nav>
+    {#if activeTab === 'versions'}
+      <Versions downloading={isDownloading} />
+    {:else}
     <div class="header">
       <div class="workbar">
         <h1>{activeTab === 'library' ? (libActiveService === 'tidal' ? $t('desktop.tidal') : $t('desktop.my_library')) : activeTab === 'artist' ? $t('desktop.search') : activeTab === 'discover' ? $t('desktop.discover') : $t('desktop.downloads')}</h1>
@@ -5122,6 +5152,20 @@
 
       <!-- v2.0.0 SF-1 — download queue. Restored jobs from a previous session
            wait here, paused, until the user resumes or discards them. -->
+      {#if activeTab === 'url' && savedLinks.length && !previewReleaseLoading}
+        <details class="queue-panel">
+          <summary>{$t('desktop.unresolved')} · {savedLinks.length}</summary>
+          <ul class="queue-list">
+            {#each savedLinks as links}
+              <li class="queue-row">
+                <span class="queue-row-title">{links[0]}</span>
+                <button class="queue-btn" on:click={() => { inputUrl = ''; loadReleasePreview(links[0], links.slice(1)); }}>{$t('app.retry')}</button>
+                <button class="queue-remove" aria-label={$t('common.dismiss')} on:click={() => rememberLinks(links, false)}>×</button>
+              </li>
+            {/each}
+          </ul>
+        </details>
+      {/if}
       {#if queueWaiting.length > 0}
         <div class="queue-panel" class:queue-panel-attn={queuePaused} role="region" aria-label="{$t('app.download_queue')}">
           <div class="queue-head">
@@ -5979,6 +6023,7 @@
     <button class="log-toggle" on:click={() => showLog = !showLog} title="{$t('common.activity_log')}">
       📋 {showLog ? $t('log.hide_log') : 'Log'}
     </button>
+    {/if}
     {/if}
   </main>
 
