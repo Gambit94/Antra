@@ -49,7 +49,7 @@ def plt(title, artist, album, *, year, track_number, playlist="My Playlist",
 
 
 def organizer(**kw):
-    root = tempfile.mkdtemp(prefix="pls")
+    root = str(Path(tempfile.mkdtemp(prefix="pls")).resolve())
     # The index is disabled so these assertions are about PATHS only; dedup is
     # exercised separately below with it switched on.
     kw.setdefault("library_index_enabled", False)
@@ -123,7 +123,7 @@ truth("library: no second copy under a playlist folder",
       not (root / "My Playlist").exists())
 
 manifest = Path(org.write_playlist_manifest("My Playlist", [canonical]))
-check("library: the .m3u is still written at the library root", manifest, root / "My Playlist.m3u")
+check("library: the .m3u8 is written at the library root", manifest, root / "My Playlist.m3u8")
 lines = manifest.read_text(encoding="utf-8").splitlines()
 check("library: manifest header", lines[0], "#EXTM3U")
 check("library: manifest points into the library",

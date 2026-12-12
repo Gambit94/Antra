@@ -132,8 +132,8 @@ a = Analysis(
         "pytest", "pytest_mock", "_pytest",
         # Jupyter / IPython
         "IPython", "jupyter", "notebook",
-        # Matplotlib / numpy / scipy — not used
-        "matplotlib", "numpy", "scipy", "pandas",
+        # Matplotlib / scipy — not used
+        "matplotlib", "scipy", "pandas",
         # playwright.async_api and playwright.sync_api are NOT imported at runtime
         # (we use raw websockets CDP). Only playwright._impl is needed for the
         # `playwright install chromium` subprocess call path, but even that is

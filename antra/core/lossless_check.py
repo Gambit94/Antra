@@ -8,7 +8,7 @@ from mutagen.flac import FLAC
 from antra.utils.runtime import get_ffmpeg_exe
 
 
-def verified_depth(path, expected_ms=None, target=None):
+def verified_depth(path, expected_ms=None, target=None, samples=None):
     """Decode the entire audio stream. A truncated FLAC can retain a perfect header."""
     try:
         audio = File(path)
@@ -32,13 +32,21 @@ def verified_depth(path, expected_ms=None, target=None):
     exe = get_ffmpeg_exe()
     if not exe:
         raise RuntimeError("FFmpeg is required for lossless verification")
+    args = [exe, "-nostdin", "-v", "error", "-xerror", "-progress", "pipe:2",
+            "-i", os.path.abspath(path), "-map", "0:a:0", "-f", "null", "-"]
+    if samples is not None:
+        # Collect a bounded mono excerpt during the same full verification decode.
+        start = max(0, length / 2 - 90)
+        args += ["-map", "0:a:0", "-af", f"atrim=start={start}:duration=180",
+                 "-ac", "1", "-ar", "11025", "-f", "f32le", "pipe:1"]
     proc = subprocess.run(
-        [exe, "-nostdin", "-v", "error", "-xerror", "-progress", "pipe:1",
-         "-i", os.path.abspath(path), "-map", "0:a:0", "-f", "null", "-"],
+        args,
         capture_output=True, timeout=max(120, length * 2),
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
-    times = re.findall(rb"^out_time_us=(\d+)", proc.stdout, re.M)
+    times = re.findall(rb"^out_time_us=(\d+)", proc.stderr, re.M)
     if proc.returncode or not times or int(times[-1]) / 1e6 < length - 0.05:
         raise ValueError("Incomplete or corrupt audio stream")
+    if samples is not None:
+        samples.append(proc.stdout)
     return depth

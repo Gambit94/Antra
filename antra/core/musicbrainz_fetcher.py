@@ -1,3 +1,4 @@
+import threading
 import logging
 import time
 import requests
@@ -9,19 +10,19 @@ logger = logging.getLogger(__name__)
 
 # Respect MusicBrainz 1 req/sec rate limit
 _last_request_time = 0.0
+_request_lock = threading.Lock()
 
 def _mb_get(url: str, params: dict) -> dict:
     global _last_request_time
-    now = time.time()
-    elapsed = now - _last_request_time
-    if elapsed < 1.0:
-        time.sleep(1.0 - elapsed)
-        
+    with _request_lock:
+        wait = 1.05 - (time.monotonic() - _last_request_time)
+        if wait > 0:
+            time.sleep(wait)
+        _last_request_time = time.monotonic()
     headers = {
-        "User-Agent": "AntraMusic/1.0 ( https://github.com/antra-music/antra )"
+        "User-Agent": "AntraMusic/1.0 ( https://github.com/Gambit94/Antra )"
     }
     
-    _last_request_time = time.time()
     resp = requests.get(url, params=params, headers=headers, timeout=10)
     if resp.ok:
         return resp.json()

@@ -154,6 +154,8 @@ class DownloadEngine:
         event_callback: Optional[Callable[[EngineEvent], None]] = None,
         controller: Optional[DownloadController] = None,
     ):
+        self._release_jobs = {}
+        self._verified_playlist_paths = set()
         self._track_locks = [threading.RLock() for _ in range(257)]
         self.resolver = resolver
         self.organizer = organizer
@@ -235,11 +237,12 @@ class DownloadEngine:
     def _fetch_lyrics_if_needed(self, track: TrackMetadata) -> None:
         if not self.cfg.fetch_lyrics or not self.lyrics:
             return
-        if track.lyrics or track.synced_lyrics:
+        if track.synced_lyrics or getattr(track, "_lyrics_checked", False):
             return
+        track._lyrics_checked = True
         try:
             plain, synced = self.lyrics.fetch(track)
-            track.lyrics = plain
+            track.lyrics = plain or track.lyrics
             track.synced_lyrics = synced
         except Exception as e:
             logger.debug(f"  ℹ  Lyrics fetch failed: {e}")
@@ -1154,6 +1157,9 @@ class DownloadEngine:
         track_total: Optional[int] = None,
     ) -> DownloadResult:
         """Full pipeline for a single track."""
+        job = self._release_jobs.get(id(track))
+        if job and not self.organizer.playlist_recording(track):
+            job.run()
         # Serialize overlapping identities, while unrelated tracks still run in parallel.
         with ExitStack() as scope:
             if self.cfg.output_format in {"lossless", "flac", "alac"}:
@@ -1200,12 +1206,18 @@ class DownloadEngine:
         scope: ExitStack,
     ) -> DownloadResult:
         # 1. Resume check — only skip if the existing file meets the current output format.
-        existing = self.organizer.is_already_downloaded(track)
         best_depth = self.cfg.output_format in {"lossless", "flac", "alac"}
+        reused = self.organizer.playlist_recording(track) if best_depth else None
+        existing = reused or self.organizer.is_already_downloaded(track)
         fallback = None
         if existing and best_depth:
             try:
-                verified_depth(existing, track.duration_ms)
+                stat = os.stat(existing)
+                stamp = (existing, stat.st_mtime_ns, stat.st_size, track.duration_ms)
+                if not reused or stamp not in self._verified_playlist_paths:
+                    verified_depth(existing, track.duration_ms)
+                    if reused:
+                        self._verified_playlist_paths.add(stamp)
             except ValueError as exc:
                 logger.warning("Rechecking %s after failed validation: %s", existing, exc)
                 existing = None
@@ -1237,10 +1249,10 @@ class DownloadEngine:
             if existing:
                 existing = self.organizer.ensure_playlist_copy(track, existing)
                 retagged = False
-                retag_path = self.organizer.retag_target(track, existing)
+                retag_path = None if reused else self.organizer.retag_target(track, existing)
                 if retag_path:
                     retagged = self._retag_existing(track, retag_path)
-                if self.cfg.save_cover_art_sidecar:
+                if self.cfg.save_cover_art_sidecar and not reused:
                     self.tagger.save_cover_art_sidecar(
                         existing, track, folder=self.organizer.release_folder_for(existing)
                     )
@@ -1312,7 +1324,7 @@ class DownloadEngine:
                 or (resolution and resolution[0].bit_depth == 16)
             )
             if restore:
-                resolution, saved_path, saved_track, destination = fallback
+                resolution, saved_path, saved_track, destination, samples = fallback
                 vars(track).update(vars(saved_track))
                 fallback = None
             if not resolution:
@@ -1532,7 +1544,8 @@ class DownloadEngine:
                             f"({truncation_reason})"
                         )
                     if best_depth:
-                        actual_depth = verified_depth(candidate_path, track.duration_ms, self.cfg.output_format)
+                        samples = []
+                        actual_depth = verified_depth(candidate_path, track.duration_ms, self.cfg.output_format, samples)
                     # Quality verification: if the adapter claimed 24-bit hi-res but
                     # the actual file is 16-bit, discard and try the next source.
                     # Amazon in particular hardcodes bit_depth=24 in search results
@@ -1658,16 +1671,19 @@ class DownloadEngine:
                 # Keep a verified 16-bit master, even if its source advertised 24.
                 # Never fetch a second known 16-bit copy while one is held.
                 if fallback is None:
-                    fallback = (resolution, file_path, deepcopy(track), destination)
+                    fallback = (resolution, file_path, deepcopy(track), destination, samples)
                 excluded_adapters.add(adapter.name)
                 continue
 
             if file_path:
+                if best_depth:
+                    from antra.core.audio_features import analyze
+                    analysis = scope.enter_context(ThreadPoolExecutor(max_workers=1)).submit(analyze, samples[0], track)
                 # 4. Enrich metadata from winning adapter + free APIs + lyrics + art
                 pre_enrich_snapshot = self._metadata_debug_snapshot(track)
                 try:
                     from antra.core.metadata_enricher import MetadataEnricher
-                    MetadataEnricher.enrich(track, result)
+                    MetadataEnricher.enrich(track, result, fetch_lyrics=self.cfg.fetch_lyrics and not self.lyrics)
                 except Exception:
                     self._enrich_track_metadata_if_needed(track)
                     self._enrich_genres_if_needed(track)
@@ -1692,6 +1708,8 @@ class DownloadEngine:
                 # the track. MetadataEnricher only fills track.is_explicit when
                 # it is None (the catalogue wins), so without this a fallback
                 # to a clean master would still be tagged explicit.
+                if best_depth:
+                    analysis.result()
                 tag_ok = self.tagger.tag(
                     file_path,
                     track,
@@ -1713,8 +1731,20 @@ class DownloadEngine:
                     )
                 if best_depth:
                     final_path = destination + os.path.splitext(file_path)[1]
-                    os.replace(file_path, final_path)
+                    if os.path.lexists(final_path):
+                        # Keep a recoverable copy of a rejected file during repair.
+                        from uuid import uuid4
+                        backup = final_path + "." + uuid4().hex + ".previous"
+                        os.rename(final_path, backup)
+                        try:
+                            os.replace(file_path, final_path)
+                        except BaseException:
+                            os.rename(backup, final_path)
+                            raise
+                    else:
+                        os.replace(file_path, final_path)
                     file_path = final_path
+                    self.tagger.save_synced_sidecar(file_path, track)
                 if self.cfg.save_cover_art_sidecar:
                     self.tagger.save_cover_art_sidecar(
                         file_path, track, folder=self.organizer.release_folder_for(file_path)
@@ -1930,6 +1960,11 @@ class DownloadEngine:
             # in-flight slot, or the budget drains and prefetching stops dead.
             try:
                 try:
+                    if self.organizer.playlist_recording(track):
+                        continue
+                    job = self._release_jobs.get(id(track))
+                    if job:
+                        job.run()
                     # A track already on disk is skipped before it ever resolves,
                     # so resolving it here would be pure waste.
                     if self.organizer.is_already_downloaded(track):
@@ -2199,7 +2234,7 @@ class DownloadEngine:
         Runs only on a complete playlist. See download_playlist's docstring for
         why the partial case must never reach this.
         """
-        if not complete_playlist:
+        if not complete_playlist or self.cfg.output_format in {"lossless", "flac", "alac"}:
             return
         mode = getattr(self.organizer, "playlist_prune_orphans", "ask")
         if mode == "off":
@@ -2294,6 +2329,9 @@ class DownloadEngine:
         selection, an auto-sync that fetched only new tracks, a single-track
         retry) every track the run did not cover looks like an orphan.
         """
+        if self.cfg.output_format in {"lossless", "flac", "alac"}:
+            from antra.core.release_tags import release_jobs
+            self._release_jobs = release_jobs(tracks, self.organizer)
         total = len(tracks)
         playlist_name = tracks[0].playlist_name if tracks and tracks[0].playlist_name else None
         self._emit(
@@ -2339,6 +2377,9 @@ class DownloadEngine:
         # Resolve ahead of the downloaders so a worker's slot is spent moving
         # bytes rather than searching. try/finally, not a bare call after the
         # pool: the side threads must not outlive this call on any exit path.
+        from antra.core.beets_register import BeetsWriter
+        writer = BeetsWriter(self.organizer)
+        stream = not playlist_name or self.organizer.playlist_in_library_mode
         self._start_prefetch(tracks)
         try:
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -2351,6 +2392,8 @@ class DownloadEngine:
                     try:
                         idx, result = future.result()
                         results[idx] = result
+                        if stream:
+                            writer.send([result])
                     except OSError as e:
                         idx = futures[future]
                         if _is_mount_lost_error(e):
@@ -2374,6 +2417,8 @@ class DownloadEngine:
                         )
         finally:
             self._stop_prefetch()
+            if stream:
+                writer.close()
 
         # Fill any slots that were cancelled or never completed
         final: list[DownloadResult] = []
@@ -2390,7 +2435,7 @@ class DownloadEngine:
             if playlist_name and final:
                 self.organizer.write_playlist_manifest(
                     playlist_name,
-                    [r.file_path for r in final if r.file_path],
+                    [r.file_path for r in final if r.file_path], partial=True,
                 )
             self._emit(
                 EngineEventType.PLAYLIST_CANCELLED,
@@ -2410,6 +2455,7 @@ class DownloadEngine:
             self.organizer.write_playlist_manifest(
                 playlist_name,
                 [r.file_path for r in final if r.file_path],
+                partial=not complete_playlist or any(not r.file_path for r in final),
             )
 
         # v2.0.0 SF-2. Before the sidecars and the batch hook, so a beets
@@ -2422,6 +2468,10 @@ class DownloadEngine:
         # .nfo describing 3 of 20 tracks claims to describe the release and does
         # not. The user re-runs and gets the real thing.
         self._write_sidecars(final)
+        if not stream:
+            writer.send(final)
+            writer.close()
+        self.organizer.trash_empty_download_folders()
 
         # v2.0.0 DMX-6, batch mode. Deliberately on the SAME path as the
         # sidecars and NOT on the cancelled return above: a rescan or a

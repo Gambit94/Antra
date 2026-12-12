@@ -135,6 +135,7 @@ class LibraryOrganizer:
         multi_artist_separator: str = "default",
         album_various_artists: bool = True,
     ):
+        self._created_folders = set()
         self.root = Path(root).resolve()
         self.full_albums = full_albums
         # v1.1.8 FEAT-11 — clearing the folder template means "no album folder";
@@ -197,6 +198,9 @@ class LibraryOrganizer:
         # because _build_identity_index() is what consumes it. A None index is
         # the pre-SF-4 behaviour exactly: every file is read.
         self._index_root = str(self.root.resolve())
+        self._playlist_index_ready = not full_albums
+        self._playlist_index_lock = threading.Lock()
+        self._playlist_index_options = (library_index_enabled, library_index_db_path)
         self._library_index = None
         self._index_version = ""
         if library_index_enabled and not full_albums:
@@ -209,12 +213,45 @@ class LibraryOrganizer:
 
     # ── Public API ────────────────────────────────────────────────────────
 
+    def _ensure_download_folder(self, folder):
+        if folder.is_dir():
+            return
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            folder.mkdir()
+        except FileExistsError:
+            if not folder.is_dir():
+                raise
+        else:
+            self._created_folders.add(folder)
+
+    def trash_empty_download_folders(self):
+        """Only empty leaves created by this batch. Never sweep an existing library."""
+        import sys
+        from uuid import uuid4
+        import subprocess
+        trash = Path.home() / ".Trash"
+        if sys.platform == "darwin" and not trash.is_dir():
+            return
+        for folder in list(self._created_folders):
+            try:
+                if (folder != self.root and self.root in folder.resolve().parents
+                        and not folder.is_symlink() and not any(folder.iterdir())):
+                    if sys.platform == "darwin":
+                        folder.rename(trash / f"Antra-{uuid4().hex}-{folder.name}")
+                    elif sys.platform.startswith("linux"):
+                        subprocess.run(["gio", "trash", str(folder)], check=False, timeout=8,
+                                       stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.TimeoutExpired):
+                logger.debug("Left folder in place: %s", folder)
+        self._created_folders.clear()
+
     def get_output_path(self, track: TrackMetadata) -> str:
         """Return the target output path WITHOUT extension."""
         if track.playlist_name and not self.playlist_in_library_mode:
             folder = self.playlist_folder_for(track.playlist_name)
             filename = self.playlist_stem_for(track)
-            folder.mkdir(parents=True, exist_ok=True)
+            self._ensure_download_folder(folder)
             return str(self._resolve_conflict_path(folder, filename, track=track))
 
         if (track.request_kind or "").lower() == "track":
@@ -222,7 +259,7 @@ class LibraryOrganizer:
 
         folder = self._with_disc_folder(self._album_folder(track), track)
         filename = self._format_filename(track, track.track_number)
-        folder.mkdir(parents=True, exist_ok=True)
+        self._ensure_download_folder(folder)
         return str(self._resolve_conflict_path(folder, filename, track=track))
 
     @property
@@ -320,7 +357,7 @@ class LibraryOrganizer:
             # as part of its album resolves to the file already on disk.
             folder = self._with_disc_folder(self._album_folder(track), track)
             filename = build_single_track_stem(track, self.filename_preferences)
-        folder.mkdir(parents=True, exist_ok=True)
+        self._ensure_download_folder(folder)
         return str(self._resolve_conflict_path(folder, filename, track=track))
 
     @staticmethod
@@ -430,6 +467,40 @@ class LibraryOrganizer:
     ) -> str:
         return build_track_stem(track, self.filename_preferences, track_number=track_number, disc_number=disc_number)
 
+    def playlist_recording(self, track):
+        """Cross-release reuse belongs exclusively to a playlist reference."""
+        if not track.playlist_name or not self.playlist_in_library_mode or track.request_kind == "album":
+            return None
+        with self._playlist_index_lock:
+            if not self._playlist_index_ready:
+                enabled, db = self._playlist_index_options
+                if enabled:
+                    self._library_index = get_library_index(db or None)
+                    self._index_version = compute_logic_version(_IDENTITY_LOGIC_FUNCTIONS)
+                self._build_identity_index()
+                self._playlist_index_ready = True
+        for key in self._track_identity_keys(track):
+            if not key.startswith(("isrc:", "spotify:", "title_artist_album:", "title_artist:", "title_artists:")):
+                continue
+            existing = self._identity_index.get(key)
+            if not existing or not os.path.isfile(existing):
+                continue
+            path = Path(existing)
+            if self.root not in path.resolve().parents or path.suffix.lower() not in {".flac", ".m4a"}:
+                continue
+            try:
+                disk = set(self._extract_identity_keys_from_file(path))
+            except Exception:
+                continue
+            if key not in disk or self._isrcs_disagree(track, self._isrc_from_identity_keys(disk)):
+                continue
+            if key.startswith("title") and track.isrc and not self._isrc_from_identity_keys(disk):
+                # With no recording ID on disk require the same release.
+                if self._different_release_slot(track, disk):
+                    continue
+            return existing
+        return None
+
     def is_already_downloaded(self, track: TrackMetadata) -> Optional[str]:
         """Return canonical file path if the track already exists in the library.
 
@@ -470,6 +541,15 @@ class LibraryOrganizer:
                 self._mark_done(track, candidate)
                 return candidate
 
+        # A previous template may have written "07 - Title" instead of
+        # "07 Title". Look only inside this album/disc and check its tags.
+        if (self.full_albums and not self.flat_library_root and Path(base).parent != self.root
+                and self.conflict_behavior == "skip" and (not track.playlist_name or self.playlist_in_library_mode)):
+            folder_index = self._playlist_folder_identity_index(Path(base).parent)
+            for key in self._track_identity_keys(track):
+                other = folder_index.get(key)
+                if other and os.path.isfile(other) and self._file_matches_track_identity(track, Path(other)):
+                    return other
         return None
 
     @property
@@ -877,16 +957,21 @@ class LibraryOrganizer:
                     del folder_index[key]
         self._save_state()
 
-    def write_playlist_manifest(self, playlist_name: str, file_paths: list[str]) -> str:
-        manifest_root = self.root if self.playlist_folder_structure == "flat" else self.playlists_root
-        manifest_path = manifest_root / f"{self._safe(playlist_name)}.m3u"
+    def write_playlist_manifest(self, playlist_name: str, file_paths: list[str], *, partial=False) -> str:
+        """Portable UTF-8 playlist. Keep repeated entries and source order."""
+        from antra.utils.fsutil import write_atomic
+        stem = self._safe(playlist_name)
+        manifest_path = self.root / (stem + (".partial.m3u8" if partial else ".m3u8"))
         lines = ["#EXTM3U"]
         for file_path in file_paths:
             if not file_path:
                 continue
-            relative = os.path.relpath(file_path, manifest_path.parent)
-            lines.append(Path(relative).as_posix())
-        manifest_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            relative = Path(os.path.relpath(file_path, self.root)).as_posix()
+            if relative.startswith("../") or "\n" in relative or "\r" in relative:
+                raise ValueError("Playlist track is outside the portable library or contains a newline")
+            lines.append("./" + relative if relative.startswith("#") else relative)
+        if len(lines) > 1:
+            write_atomic(str(manifest_path), "\n".join(lines) + "\n")
         return str(manifest_path)
 
     def _resolve_conflict_path(self, folder: Path, stem: str, track: Optional[TrackMetadata] = None) -> Path:
@@ -1043,6 +1128,8 @@ class LibraryOrganizer:
         misses = 0
 
         for file_path in self.root.rglob("*"):
+            if any(part.startswith(".antra-") for part in file_path.parts):
+                continue
             if not file_path.is_file() or file_path.suffix.lower() not in SUPPORTED_AUDIO_EXTENSIONS:
                 continue
 

@@ -842,6 +842,12 @@ class AntraService:
                             except (ValueError, TypeError):
                                 pass
 
+            # Playlist position is not an album track number. A playlist
+            # containing only CD2 track 7 must never turn it into CD1 track 1.
+            if any(t.playlist_name or t.request_kind in {"playlist", "track"} for t in group):
+                reordered_tracks.extend(group)
+                continue
+
             AntraService._infer_apple_album_disc_numbers_from_source_order(group)
 
             # ── 2. Disc normalization ─────────────────────────────────

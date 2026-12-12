@@ -1950,8 +1950,25 @@
       // Migrate existing desktop configs too, including Smart Dedup from upstream.
       const previousMode = config.library_mode;
       config.library_mode = 'full_albums';
-      if (previousMode !== config.library_mode || previousFormat !== config.output_format) {
+      // Set the album profile once. Later settings changes remain user-controlled.
+      const setupAlbums = !localStorage.getItem('antra.albumProfile.v1');
+      if (setupAlbums) {
+        Object.assign(config, {
+          album_track_filename_template: '{track} {title}',
+          single_track_filename_template: '{track} {title}',
+          folder_structure_template: '{album_artist}/{album}',
+          single_track_structure: 'album_numbered',
+          track_number_padding: 2, multi_disc_handling: 'folder',
+          playlist_storage_mode: 'library', playlist_prune_orphans: 'off',
+          filename_conflict_behavior: 'skip', featured_artists_mode: 'move',
+          fetch_lyrics: true, embedded_artwork_size: 1000, embedded_artwork_png: false,
+          save_cover_art_sidecar: true, local_artwork_size: 1000,
+          local_artwork_format: 'jpg', cover_image_template: 'cover',
+        });
+      }
+      if (setupAlbums || previousMode !== config.library_mode || previousFormat !== config.output_format) {
         await SaveConfig(config);
+        if (setupAlbums) localStorage.setItem('antra.albumProfile.v1', '1');
       }
       if (!config.max_retries || config.max_retries < 1) {
         config.max_retries = 3;
@@ -2953,7 +2970,7 @@
   }
 
   // Tab mode
-  let activeTab: 'library' | 'url' | 'artist' | 'discover' = 'library';
+  let activeTab: 'library' | 'url' | 'artist' | 'discover' = 'url';
   let searchQuery = '';
 
   // Discovery variables
@@ -4947,26 +4964,30 @@
   </main>
 {:else}
   <main class="app">
+    <nav class="rail" aria-label="Antra">
+      <div class="wordmark"><span><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10v4m4-8v12m5-16v20m5-15v10m4-7v4"/></svg></span><b>Antra</b></div>
+      <div class="rail-section">Music</div>
+      <button class="rail-link"  aria-current={(activeTab === 'url') ? 'page' : undefined} title="Downloads" on:click={() => activeTab = 'url'}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-5 5 5 5-5M3 15v4q0 2 2 2h14q2 0 2-2v-4"/></svg><span>Downloads</span>{#if queueItems.length || isDownloading}<small>{queueItems.length + Number(isDownloading)}</small>{/if}</button>
+      <button class="rail-link"  aria-current={(activeTab === 'library' && libActiveService === 'tidal') ? 'page' : undefined} title="TIDAL" on:click={() => { activeTab = 'library'; libActiveService = 'tidal'; if (!tidalPlaylists.length) loadTidalLibrary(); }}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 9l3-3 3 3-3 3zm7 0 3-3 3 3-3 3zm7 0 3-3 3 3-3 3zm-7 7 3-3 3 3-3 3z"/></svg><span>TIDAL</span></button>
+      <button class="rail-link"  aria-current={(activeTab === 'library' && libActiveService !== 'tidal') ? 'page' : undefined} title="My Library" on:click={() => { activeTab = 'library'; if (libActiveService === 'tidal') libActiveService = 'spotify'; if (!spotifyLibrary && !spotifyLibraryLoading && config.spotify_sp_dc) loadSpotifyLibrary(); }}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v16M9 4v16m5-15 5 15"/></svg><span>My Library</span></button>
+      <button class="rail-link"  aria-current={(activeTab === 'artist') ? 'page' : undefined} title="Search" on:click={() => activeTab = 'artist'}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0zm-2 5 6 6"/></svg><span>Search</span></button>
+      <button class="rail-link"   title="Discover" on:click={() => { activeTab = 'discover'; if (!discoveryGenres.length) loadDiscoveryGenres(); if (!discoveryData) loadDiscoveryData(); }}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0zM16 8l-3 6-5 2 3-6z"/></svg><span>Discover</span></button>
+      <div class="rail-section">Collection</div>
+      <button class="rail-link"   title="My music" on:click={openDownloadedMusic}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h7l2 3h9v12H3z"/></svg><span>My music</span></button>
+      <button class="rail-link"   title="History" on:click={openHistory}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4v6h6M3 10a9 9 0 1 1 1 7m8-10v5l3 2"/></svg><span>History</span></button>
+      <button class="rail-link"   title="Analyzer" on:click={() => showAnalyzer = true}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10v4m4-8v12m5-16v20m5-15v10m4-7v4"/></svg><span>Analyzer</span></button>
+      <button class="rail-link"   title="Availability" on:click={() => { showAvailability = true; availabilityResult = null; availabilityError = ''; }}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zM8 12l3 3 5-6"/></svg><span>Availability</span></button>
+      <div class="rail-section rail-bottom">Preferences</div>
+      <button class="rail-link"   title="Folders" on:click={openFolderSettings}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h7l2 3h9v12H3zM9 14h6m-3-3v6"/></svg><span>Folders</span></button>
+      <button class="rail-link"   title="Appearance" on:click={() => showThemes = true}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18zm0 0v18m3-15v12m3-10v8"/></svg><span>Appearance</span></button>
+      <button class="rail-link" bind:this={settingsButtonEl}  title="Settings" on:click={openSettings}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h6m4 0h8M3 17h11m4 0h3M9 5h4v4H9zm5 10h4v4h-4z"/></svg><span>Settings</span></button>
+    </nav>
     <div class="header">
-      <div style="display: flex; justify-content: space-between; align-items: center;">
-        <div style="display: flex; align-items: center; gap: 10px;">
-          <div>
-            <h3 style="margin:0; color:var(--accent-color);">{$t('app.antra')}</h3>
-            <p style="margin:0; font-size: 11px; color: #555; letter-spacing: 0.05em;">{$t('app.music_library_engine')}</p>
-          </div>
-        </div>
-        <div style="display: flex; gap: 8px; align-items: center;">
-          <!-- A shortcut nobody knows about is a shortcut nobody uses, and there
-               is no menu bar here to advertise it. -->
-          <button class="pal-chip" on:click={openPalette} title="{$t('app.command_palette_ctrl_k')}"><span>{$t('app.ctrl')}</span><span>K</span></button>
-          <button on:click={openDownloadedMusic} title="{$t('app.downloaded_music')}" style="background: rgba(255,255,255,0.05); padding: 6px 10px; font-size: 16px; border-color: rgba(255,255,255,0.1); line-height:1;">🎵</button>
-          <button on:click={openHistory} title="{$t('app.library_history')}" style="background: rgba(255,255,255,0.05); padding: 6px 10px; font-size: 16px; border-color: rgba(255,255,255,0.1); line-height:1;">🕒</button>
-          <button on:click={() => { showAnalyzer = true; }} title="{$t('app.audio_analyzer')}" style="background: rgba(255,255,255,0.05); padding: 6px 10px; font-size: 16px; border-color: rgba(255,255,255,0.1); line-height:1;">🔬</button>
-          <button on:click={() => { showAvailability = true; availabilityResult = null; availabilityError = ''; }} title="{$t('app.album_availability_studio')}" style="background: rgba(255,255,255,0.05); padding: 6px 10px; font-size: 16px; border-color: rgba(255,255,255,0.1); line-height:1;">🌍</button>
-          <button on:click={() => showThemes = true} title="{$t('app.themes')}" style="background: rgba(255,255,255,0.05); padding: 6px 10px; font-size: 16px; border-color: rgba(255,255,255,0.1); line-height:1;">🎨</button>
-          <button on:click={openFolderSettings} title="{$t('app.library_folder_settings')}" style="background: rgba(255,255,255,0.05); padding: 6px 10px; font-size: 16px; border-color: rgba(255,255,255,0.1); line-height:1;">📁</button>
-          <button bind:this={settingsButtonEl} on:click={openSettings} title="{$t('app.settings')}" style="background: rgba(255,255,255,0.05); padding: 6px 10px; font-size: 16px; border-color: rgba(255,255,255,0.1); line-height:1;">⚙️</button>
-          <div style="width: 1px; height: 20px; background: rgba(255,255,255,0.1); margin: 0 2px;"></div>
+      <div class="workbar">
+        <h1>{activeTab === 'library' ? (libActiveService === 'tidal' ? 'TIDAL' : 'My Library') : activeTab === 'artist' ? 'Search' : activeTab === 'discover' ? 'Discover' : 'Downloads'}</h1>
+        <button class="pal-chip" on:click={openPalette} title="{$t('app.command_palette_ctrl_k')}"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0zm-2 5 6 6"/></svg><span>{navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'}</span><span>K</span></button>
+        <button class="access-link" on:click={() => focusSetting('antra_api_key')} title="{$t('settings.supporter_key')}"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1z"/></svg>{isSupporter ? (keyInfo?.key_type === 'premium' ? 'Premium' : 'Supporter') : 'Supporter key'}</button>
+        <div class="community">
           <div class="kofi-wrap">
             <button title="{$t('app.support_antra_on_patreon')}" on:click={() => kofiTooltipVisible = !kofiTooltipVisible} style="background: transparent; border: none; padding: 4px 6px; cursor: pointer; display: flex; align-items: center; opacity: 0.7; transition: opacity 0.15s;" on:mouseenter={(e) => e.currentTarget.style.opacity='1'} on:mouseleave={(e) => e.currentTarget.style.opacity='0.7'}>
               <svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -4999,30 +5020,6 @@
           </button>
         </div>
       </div>
-      <!-- Mode toggle -->
-      <div style="margin-top: 16px; display: flex; gap: 6px; margin-bottom: 8px;">
-        <button
-          on:click={() => { activeTab = 'library'; inputUrl = ''; if (!spotifyLibrary && !spotifyLibraryLoading && config.spotify_sp_dc) loadSpotifyLibrary(); }}
-          style="font-size: 12px; padding: 4px 12px; opacity: {activeTab === 'library' ? 1 : 0.45}; border-color: {activeTab === 'library' ? 'var(--accent-color)' : 'rgba(255,255,255,0.1)'};">
-          {$t('app.my_library')}
-        </button>
-        <button
-          on:click={() => { activeTab = 'url'; searchQuery = ''; }}
-          style="font-size: 12px; padding: 4px 12px; opacity: {activeTab === 'url' ? 1 : 0.45}; border-color: {activeTab === 'url' ? 'var(--accent-color)' : 'rgba(255,255,255,0.1)'};">
-          {$t('app.url')}
-        </button>
-        <button
-          on:click={() => { activeTab = 'artist'; inputUrl = ''; }}
-          style="font-size: 12px; padding: 4px 12px; opacity: {activeTab === 'artist' ? 1 : 0.45}; border-color: {activeTab === 'artist' ? 'var(--accent-color)' : 'rgba(255,255,255,0.1)'};">
-          {$t('app.search')}
-        </button>
-        <button
-          on:click={() => { activeTab = 'discover'; inputUrl = ''; if (!discoveryGenres.length) loadDiscoveryGenres(); if (!discoveryData) loadDiscoveryData(); }}
-          style="font-size: 12px; padding: 4px 12px; opacity: {activeTab === 'discover' ? 1 : 0.45}; border-color: {activeTab === 'discover' ? 'var(--accent-color)' : 'rgba(255,255,255,0.1)'};">
-          {$t('common.discover')}
-        </button>
-      </div>
-
       {#if activeTab === 'library'}
         <!-- My Library tab content rendered below health chips -->
       {:else if activeTab === 'artist'}
@@ -5075,9 +5072,9 @@
           <textarea
             bind:this={inputUrlEl}
             bind:value={inputUrl}
-            placeholder="{$t('app.paste_one_or_more_spotify_apple_music')}"
+            aria-label="Music links" placeholder="Paste TIDAL, Spotify, Apple Music or other music links, one per line…"
             rows="4"
-            on:keydown={(e) => e.key === 'Enter' && e.ctrlKey && submitUrlBar()}
+            on:keydown={(e) => e.key === 'Enter' && (e.ctrlKey || e.metaKey) && submitUrlBar()}
             on:contextmenu={pasteClipboardIntoUrlBox}
             style="flex: 1; min-width: 0; resize: vertical; min-height: 64px; max-height: 200px; font-family: inherit; font-size: 13px;"
           ></textarea>
@@ -5357,7 +5354,7 @@
 
       {#if libActiveService === 'tidal'}
         <div class="discover-section-header">
-          <h3>TIDAL</h3>
+          <h3>{config.tidal_enabled ? 'Playlists & favorites' : 'Connect your account'}</h3>
           {#if config.tidal_enabled}
             <button class="format-pill" disabled={tidalLoading} on:click={loadTidalLibrary}>Refresh</button>
           {/if}
@@ -5367,20 +5364,20 @@
           </button>
         </div>
         {#if tidalOAuth.phase === 'waiting_browser' && tidalOAuth.url?.startsWith('https://link.tidal.com/')}
-          <button class="format-pill active" on:click={() => BrowserOpenURL(tidalOAuth.url || '')}>Authorize on TIDAL</button>
+          <button class="format-pill active" on:click={() => openExternal(tidalOAuth.url)}>Authorize on TIDAL</button>
         {:else if tidalOAuth.message}
           <p role="status">{tidalOAuth.message}</p>
         {/if}
         {#if tidalLoading}<p role="status">Loading playlists…</p>{/if}
         {#if tidalError}<p role="alert">{tidalError}</p>{/if}
         {#if config.tidal_enabled}
-          <div class="discover-grid">
+          <div class="discover-grid tidal-grid">
             <button class="discovery-card lib-card" on:click={() => downloadPlaylistUrl('https://tidal.com/browse/playlist/favorites')}>
               <span class="discovery-title">♥ Favorite tracks</span>
             </button>
             {#each tidalPlaylists as playlist}
               <button class="discovery-card lib-card" on:click={() => downloadPlaylistUrl(playlist.url)}>
-                <span class="discovery-title">{playlist.name}</span>
+                <span class="tidal-art" aria-hidden="true"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8 17V6l12-3v12M8 17a3 3 0 1 1-6 0 3 3 0 1 1 6 0zm12-2a3 3 0 1 1-6 0 3 3 0 1 1 6 0z"/></svg></span><span class="discovery-title">{playlist.name}</span>
               </button>
             {/each}
           </div>
@@ -5800,8 +5797,12 @@
           {/each}
         {:else if trackOrder.length === 0}
           <div class="tracklist-empty">
-            {#if !config.spotify_sp_dc && historyItems.length === 0}
-              <p>{$t('app.paste_url_hint')}</p>
+            {#if activeTab === 'url' && !isDownloading && !previewReleaseLoading}
+              <div class="sleeve" aria-hidden="true"><i></i><b></b></div>
+              <strong>{inputUrl ? 'Ready to preview' : 'Add music to your collection'}</strong>
+              {#if inputUrl}<span>Preview your selection before downloading.</span>
+              {:else}<span>Paste a link above or choose a playlist from TIDAL.</span>
+              <button on:click={() => { activeTab = 'library'; libActiveService = 'tidal'; if (!tidalPlaylists.length) loadTidalLibrary(); }}>Open TIDAL →</button>{/if}
             {/if}
           </div>
         {:else}

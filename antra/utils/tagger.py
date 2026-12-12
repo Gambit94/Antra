@@ -214,6 +214,7 @@ class FileTagger:
         self._artist_image_url_cache: dict[str, Optional[str]] = {}
         self._artist_image_cache: dict[str, Optional[list[tuple[bytes, str]]]] = {}
         self._sidecar_lock = threading.Lock()
+        self._cover_locks = [threading.Lock() for _ in range(16)]
         # v1.1.8 FEAT-4 — record which Antra version/source produced the file.
         self.write_antra_tags = write_antra_tags
         # v2.0.0 FR-2 — cover art naming/size/format/quality.
@@ -590,6 +591,10 @@ class FileTagger:
 
     def _tag_flac(self, path: str, track: TrackMetadata):
         audio = FLAC(path)
+        for field, attr in (("BPM", "bpm"), ("INITIALKEY", "initial_key"),
+                            ("MUSICBRAINZ_ALBUMID", "mb_release"), ("MUSICBRAINZ_TRACKID", "mb_recording")):
+            if getattr(track, attr, None):
+                audio[field] = [str(getattr(track, attr))]
 
         # v2.0.0 DMX-1 — every write below is gated by self._want(<field>).
         # The field ids are the ones in TAG_FIELDS; anything not switched off
@@ -739,6 +744,12 @@ class FileTagger:
         delivered_explicit: Optional[bool] = None,
     ):
         audio = MP4(path)
+        if getattr(track, "bpm", None):
+            audio["tmpo"] = [track.bpm]
+        for field, attr in (("initialkey", "initial_key"), ("MusicBrainz Album Id", "mb_release"),
+                            ("MusicBrainz Track Id", "mb_recording")):
+            if getattr(track, attr, None):
+                audio["----:com.apple.iTunes:" + field] = [MP4FreeForm(getattr(track, attr).encode())]
 
         tx = self._text(track)
         if tx.title and self._want("title"):
@@ -792,6 +803,10 @@ class FileTagger:
     # ── Helpers ───────────────────────────────────────────────────────────
 
     def _fetch_artwork(self, url: Optional[str]) -> Optional[tuple[bytes, str, int, int, int]]:
+        with self._cover_locks[hash(url) % len(self._cover_locks)]:
+            return self._load_embedded(url)
+
+    def _load_embedded(self, url):
         """Artwork prepared for EMBEDDING (one copy per track)."""
         if not url:
             return None
@@ -837,6 +852,11 @@ class FileTagger:
         """
         if not url:
             return None
+        if (self.artwork.local_artwork_size == self.artwork.embedded_artwork_size
+                and self.artwork.local_artwork_format == "jpg" and not self.artwork.embedded_artwork_png):
+            embedded = self._fetch_artwork(url)
+            if embedded and embedded[1] == "image/jpeg":
+                return [(embedded[0], "image/jpeg")]
         if url in self._raw_artwork_cache:
             return self._raw_artwork_cache[url]
 
@@ -938,6 +958,19 @@ class FileTagger:
             # Artwork must never break a download — keep the original.
             logger.warning("Artwork processing failed (%s); using it as-is", e)
             return data, mime, width, height, 24 if mime == "image/jpeg" else 32
+
+    def save_synced_sidecar(self, file_path, track):
+        if not track.synced_lyrics or not self._want("synced_lyrics"):
+            return
+        try:
+            path = os.path.splitext(file_path)[0] + ".lrc"
+            text = track.synced_lyrics
+            if track.duration_ms:
+                text = validate_and_strip_lrc(text, track.duration_ms)
+            if text and not os.path.exists(path):
+                write_atomic(path, text)
+        except Exception as exc:
+            logger.warning("Could not save synced lyrics for %s: %s", track.title, exc)
 
     def _write_lyrics_sidecars(self, file_path: str, track: TrackMetadata):
         """

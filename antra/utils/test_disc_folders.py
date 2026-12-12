@@ -55,8 +55,9 @@ def build_old_tree() -> Path:
         shutil.copytree(ROOT / pkg, base / pkg, ignore=shutil.ignore_patterns("*.bak", "__pycache__"))
     for rel, pairs in REVERSE.items():
         p = base / rel
-        data = p.read_bytes().decode("utf-8")
+        data = p.read_text(encoding="utf-8")
         for new, old in pairs:
+            new, old = new.replace("\r\n", "\n"), old.replace("\r\n", "\n")
             assert data.count(new) == 1, (rel, new[:60], data.count(new))
             data = data.replace(new, old)
         p.write_bytes(data.encode("utf-8"))

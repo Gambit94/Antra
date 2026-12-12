@@ -1,4 +1,4 @@
-name: Lossless Mac
+name: Lossless Desktop
 on:
   push:
     branches: [main]
@@ -6,8 +6,12 @@ on:
 permissions:
   contents: read
 jobs:
-  mac:
-    runs-on: macos-latest
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -21,8 +25,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config ffmpeg
       - run: pip install -r requirements-desktop.txt
-      - run: python -m unittest tools.test_best_depth tools.test_tidal_library
+      - run: python -m unittest tools.test_best_depth tools.test_tidal_library tools.test_album_workflow
       - run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
       - run: python tools/fetch_fpcalc.py
       - name: Build and check embedded backend
@@ -32,12 +38,44 @@ jobs:
           pyinstaller backend_runtime.spec --distpath runtime/backend --noconfirm
           ./runtime/backend/AntraBackend --help
           ./runtime/backend/AntraBackend --config /dev/null --tidal-library | grep "Could not load TIDAL"
+      - name: Build Linux app
+        if: runner.os == 'Linux'
+        working-directory: antra-wails
+        run: |
+          wails build -clean -tags webkit2_41
+          test -x build/bin/Antra
+          tar -C build/bin -czf ../Antra-Linux-x86_64.tar.gz Antra
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: Antra-Linux-x86_64
+          path: Antra-Linux-x86_64.tar.gz
       - name: Build Mac app
+        if: runner.os == 'macOS'
         working-directory: antra-wails
         run: |
           wails build -clean
           ditto -c -k --keepParent build/bin/Antra.app ../Antra-Lossless-Mac.zip
       - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
         with:
           name: Antra-Lossless-Apple-Silicon
           path: Antra-Lossless-Mac.zip
+  interface:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: antra-wails/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --no-audit
+      - name: Interface regression tests
+        run: |
+          failed=0
+          for test in test_*.cjs; do
+            node "$test" || { echo "::error::$test"; failed=1; }
+          done
+          exit "$failed"
