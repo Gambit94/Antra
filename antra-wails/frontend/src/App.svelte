@@ -12,7 +12,7 @@
   // opaque set id, never a path.
   import { DeletePlaylistOrphans } from '../wailsjs/go/main/App.js';
   import { parsePlaylistFile, buildImportPayload, MAX_ROWS as IMPORT_MAX_ROWS, type ImportResult } from './lib/importer';
-  import { ScanFolder, AnalyzeAudio, PickAnalyzerFiles, WriteFile, GetArtistDiscography, SearchArtists, GetSlskdWebUIInfo, GetDownloadedMusicLibrary, GetDownloadedRelease, GetSupportStatus, GetAlbumAvailability, GetSpotifyLibrary, GetAppleMusicLibrary, RunAutoSync, GetTrackLyrics, GetKeyInfo, ValidateKey, StartDeviceLogin, PollDeviceLogin, SignOutDevice, RenewDeviceTokenIfNeeded, GetDeviceAccountStatus, ExtractArtworkSeed, CustomThemeSeed, CustomThemeTable } from '../wailsjs/go/main/App.js';
+  import { ScanFolder, AnalyzeAudio, PickAnalyzerFiles, WriteFile, GetArtistDiscography, SearchArtists, GetSlskdWebUIInfo, GetDownloadedMusicLibrary, GetDownloadedRelease, GetSupportStatus, GetAlbumAvailability, GetSpotifyLibrary, GetTidalLibrary, GetAppleMusicLibrary, RunAutoSync, GetTrackLyrics, GetKeyInfo, ValidateKey, StartDeviceLogin, PollDeviceLogin, SignOutDevice, RenewDeviceTokenIfNeeded, GetDeviceAccountStatus, ExtractArtworkSeed, CustomThemeSeed, CustomThemeTable } from '../wailsjs/go/main/App.js';
   import { EventsOn, BrowserOpenURL, ClipboardGetText, ClipboardSetText } from '../wailsjs/runtime/runtime.js';
   import type { main } from '../wailsjs/go/models';
   import AntraLogo from './AntraLogo.svelte';
@@ -223,11 +223,11 @@
     qobuz_enabled: false,
     qobuz_email: '',
     qobuz_password: '',
-    qobuz_app_id: '285473059',
+    qobuz_app_id: '',
     qobuz_app_secret: '',
     qobuz_user_auth_token: '',
     deezer_arl_token: '',
-    deezer_bf_secret: 'g4el58wc0zvf9na1',
+    deezer_bf_secret: '',
     output_format: 'lossless',
     max_retries: 3,
     library_mode: 'smart_dedup',
@@ -1270,7 +1270,25 @@
   let appleLibraryError = '';
 
   // Service switcher for My Library tab
-  let libActiveService: 'spotify' | 'apple' = 'spotify';
+  let libActiveService: 'spotify' | 'apple' | 'tidal' = 'spotify';
+  let tidalPlaylists: {name: string; url: string}[] = [];
+  let tidalLoading = false;
+  let tidalError = '';
+  async function loadTidalLibrary() {
+    if (!config.tidal_enabled || tidalLoading) return;
+    tidalLoading = true;
+    tidalError = '';
+    tidalPlaylists = [];
+    try {
+      const data = JSON.parse(await GetTidalLibrary());
+      if (data.error) tidalError = data.error;
+      else tidalPlaylists = data.playlists || [];
+    } catch {
+      tidalError = 'Could not load TIDAL. Try signing in again.';
+    } finally {
+      tidalLoading = false;
+    }
+  }
 
   async function loadAppleMusicLibrary() {
     if (!config.apple_music_user_token || !config.apple_authorization_token) return;
@@ -1470,31 +1488,15 @@
     setDownloadSources(selected.length ? selected : ['auto']);
   }
   const formatOptions = [
-    { value: 'auto',     name: 'Auto', label: 'opts.format.auto' },
     { value: 'lossless', name: 'FLAC', label: 'opts.format.lossless' },
     { value: 'alac',     name: 'ALAC', label: 'opts.format.alac' },
     { value: 'aac',      name: 'AAC',  label: 'opts.format.aac' },
     { value: 'mp3',      name: 'MP3',  label: 'opts.format.mp3' },
   ];
 
-  // Derive parent format and bit-depth from the stored output_format value
-  // e.g. 'lossless-16' → parent='lossless', bitDepth='16'
-  $: _fmtBase       = (config.output_format || 'auto').replace(/-16$|-24$/, '');
-  $: _fmtBitDepth   = config.output_format?.endsWith('-16') ? '16' : config.output_format?.endsWith('-24') ? '24' : '';
-  $: showBitDepthRow = _fmtBase === 'lossless' || _fmtBase === 'alac';
-
+  $: _fmtBase = config.output_format || 'lossless';
   async function setParentFormat(val: string) {
-    // Preserve bit-depth selection when switching between FLAC and ALAC
-    if ((val === 'lossless' || val === 'alac') && _fmtBitDepth) {
-      config.output_format = val + '-' + _fmtBitDepth;
-    } else {
-      config.output_format = val;
-    }
-    await SaveConfig(config);
-  }
-
-  async function setBitDepth(depth: string) {
-    config.output_format = _fmtBase + '-' + depth;
+    config.output_format = val;
     await SaveConfig(config);
   }
 
@@ -1939,9 +1941,13 @@
       if (!config.first_run_complete) {
         setupMode = true;
       }
-      if (!config.output_format) {
+      const previousFormat = config.output_format;
+      if (config.output_format?.startsWith('alac')) {
+        config.output_format = 'alac';
+      } else if (!config.output_format || /^(auto|source|flac|lossless)/.test(config.output_format)) {
         config.output_format = 'lossless';
       }
+      if (previousFormat !== config.output_format) await SaveConfig(config);
       if (!config.max_retries || config.max_retries < 1) {
         config.max_retries = 3;
       }
@@ -1956,9 +1962,6 @@
       config.sources_enabled = [];
       if (typeof config.soulseek_seed_after_download !== 'boolean') {
         config.soulseek_seed_after_download = false;
-      }
-      if (!config.qobuz_app_id) {
-        config.qobuz_app_id = '285473059';
       }
       if (!config.library_mode) {
         config.library_mode = 'smart_dedup';
@@ -2194,6 +2197,7 @@
             config.tidal_enabled = true;
             config.tidal_auth_mode = 'session_json';
             config.tidal_session_json = payload.session_json;
+            loadTidalLibrary();
           }
           // Trigger validation automatically so user sees the green tick
           tidalValidationStatus = {
@@ -4574,17 +4578,6 @@
         run: () => setParentFormat(f.value),
       });
     });
-    ['16', '24'].forEach(d => {
-      c.push({
-        id: 'fmt.depth.' + d, group: tr('palette.group.output_format'),
-        label: tr('palette.cmd.bit_depth', { depth: d }),
-        hint: _fmtBitDepth === d ? tr('palette.hint.current') : '',
-        keywords: ['hi-res', 'hires', 'lossless', 'depth'],
-        when: () => showBitDepthRow,
-        run: () => setBitDepth(d),
-      });
-    });
-
     /* ── Download sources ────────────────────────────────────────────────── */
     downloadSourceOptions.forEach(s => {
       const on = selectedDownloadSources.includes(s.value);
@@ -5194,21 +5187,8 @@
                 : (settingsNotice = $t('app.atmos_requires_key'))}
             >{isSupporter ? 'Atmos' : $t('app.atmos_locked_label')}</button>
           </div>
-          {#if showBitDepthRow}
-            <div class="format-sub-row">
-              <button
-                class="format-pill format-pill--sub"
-                class:active={_fmtBitDepth === '16'}
-                title="{_fmtBase === 'lossless' ? $t('app.flac16_tooltip') : $t('app.alac16_tooltip')}"
-                on:click={() => setBitDepth('16')}
-              >{$t('app.16_bit')}</button>
-              <button
-                class="format-pill format-pill--sub"
-                class:active={_fmtBitDepth === '24'}
-                title="{_fmtBase === 'lossless' ? $t('app.flac24_tooltip') : $t('app.alac24_tooltip')}"
-                on:click={() => setBitDepth('24')}
-              >{$t('app.24_bit')}</button>
-            </div>
+          {#if _fmtBase === 'lossless' || _fmtBase === 'alac'}
+            <div class="format-sub-row">24-bit preferred · 16-bit fallback</div>
           {/if}
         </div>
       </div>
@@ -5369,7 +5349,41 @@
           </span>
           {$t('common.apple_music')}
         </button>
+        <button class="lib-service-tab" class:active={libActiveService === 'tidal'}
+          on:click={() => { libActiveService = 'tidal'; loadTidalLibrary(); }}>TIDAL</button>
       </div>
+
+      {#if libActiveService === 'tidal'}
+        <div class="discover-section-header">
+          <h3>TIDAL</h3>
+          {#if config.tidal_enabled}
+            <button class="format-pill" disabled={tidalLoading} on:click={loadTidalLibrary}>Refresh</button>
+          {/if}
+          <button class="format-pill" on:click={startTidalOAuth}
+            disabled={tidalOAuth.phase === 'starting' || tidalOAuth.phase === 'waiting_browser'}>
+            {config.tidal_enabled ? 'Reconnect TIDAL' : 'Sign in to TIDAL'}
+          </button>
+        </div>
+        {#if tidalOAuth.phase === 'waiting_browser' && tidalOAuth.url?.startsWith('https://link.tidal.com/')}
+          <button class="format-pill active" on:click={() => BrowserOpenURL(tidalOAuth.url || '')}>Authorize on TIDAL</button>
+        {:else if tidalOAuth.message}
+          <p role="status">{tidalOAuth.message}</p>
+        {/if}
+        {#if tidalLoading}<p role="status">Loading playlists…</p>{/if}
+        {#if tidalError}<p role="alert">{tidalError}</p>{/if}
+        {#if config.tidal_enabled}
+          <div class="discover-grid">
+            <button class="discovery-card lib-card" on:click={() => downloadPlaylistUrl('https://tidal.com/browse/playlist/favorites')}>
+              <span class="discovery-title">♥ Favorite tracks</span>
+            </button>
+            {#each tidalPlaylists as playlist}
+              <button class="discovery-card lib-card" on:click={() => downloadPlaylistUrl(playlist.url)}>
+                <span class="discovery-title">{playlist.name}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+      {/if}
 
       {#if libActiveService === 'spotify'}
       {#if !config.spotify_sp_dc}

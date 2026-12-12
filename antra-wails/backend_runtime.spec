@@ -14,7 +14,7 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules, collect_dynamic_libs
 
 ROOT = Path.cwd().parent  # Antra/
-ENTRY = ROOT / "antra" / "json_cli.py"
+ENTRY = ROOT / "antra" / "desktop_entry.py"
 
 # ── CRITICAL: put ROOT on sys.path BEFORE any collect_submodules() call ──────
 # collect_submodules() genuinely IMPORTS the package to walk it, using the live
@@ -34,6 +34,7 @@ if str(ROOT) not in sys.path:
 hiddenimports = (
     collect_submodules("antra")
     + collect_submodules("antra_shared")
+    + collect_submodules("tidalapi")
     + collect_submodules("spotipy")
     + collect_submodules("mutagen")
     + collect_submodules("requests")

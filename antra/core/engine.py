@@ -1,6 +1,9 @@
 """
 Download engine — orchestrates resolve → download → tag → organize.
 """
+from contextlib import ExitStack
+from copy import deepcopy
+from tempfile import TemporaryDirectory
 import logging
 import os
 import re
@@ -14,6 +17,7 @@ from typing import Callable, Optional
 
 from mutagen import File as MutagenFile
 
+from antra.core.lossless_check import verified_depth
 from antra.core.control import DownloadController
 from antra.core.events import EngineEvent, EngineEventType
 from antra.core.models import AudioFormat, TrackMetadata, DownloadResult, DownloadStatus
@@ -150,6 +154,7 @@ class DownloadEngine:
         event_callback: Optional[Callable[[EngineEvent], None]] = None,
         controller: Optional[DownloadController] = None,
     ):
+        self._track_locks = [threading.RLock() for _ in range(257)]
         self.resolver = resolver
         self.organizer = organizer
         self.lyrics = lyrics_fetcher
@@ -1149,9 +1154,19 @@ class DownloadEngine:
         track_total: Optional[int] = None,
     ) -> DownloadResult:
         """Full pipeline for a single track."""
+        # Serialize overlapping identities, while unrelated tracks still run in parallel.
+        with ExitStack() as scope:
+            if self.cfg.output_format in {"lossless", "flac", "alac"}:
+                keys = self.organizer._track_identity_keys(track)
+                slots = {hash(k) % len(self._track_locks) for k in keys}
+                for slot in sorted(slots):
+                    scope.enter_context(self._track_locks[slot])
+            return self._locked_download(track, track_index, track_total, scope)
+
+    def _locked_download(self, track, track_index, track_total, scope):
         stash: dict[str, str] = {}
         try:
-            result = self._download_track_impl(track, track_index, track_total, stash)
+            result = self._download_track_impl(track, track_index, track_total, stash, scope)
         except BaseException:
             self._finish_overwrite_stash(stash, success=False)
             raise
@@ -1182,9 +1197,18 @@ class DownloadEngine:
         track_index: Optional[int],
         track_total: Optional[int],
         overwrite_stash: dict[str, str],
+        scope: ExitStack,
     ) -> DownloadResult:
         # 1. Resume check — only skip if the existing file meets the current output format.
         existing = self.organizer.is_already_downloaded(track)
+        best_depth = self.cfg.output_format in {"lossless", "flac", "alac"}
+        fallback = None
+        if existing and best_depth:
+            try:
+                verified_depth(existing, track.duration_ms)
+            except ValueError as exc:
+                logger.warning("Rechecking %s after failed validation: %s", existing, exc)
+                existing = None
         if existing:
             # In lossless-only mode, don't accept a previously-downloaded lossy file.
             # Re-download it as lossless instead.
@@ -1283,6 +1307,14 @@ class DownloadEngine:
             # prior download-failure reason for them is preserved; the selected
             # adapter's "found" entry is overridden below if its download fails.
             source_chain.update(resolve_report)
+            restore = fallback and (
+                (not resolution and not (rate_limited_adapters - rate_limited_retried))
+                or (resolution and resolution[0].bit_depth == 16)
+            )
+            if restore:
+                resolution, saved_path, saved_track, destination = fallback
+                vars(track).update(vars(saved_track))
+                fallback = None
             if not resolution:
                 # Before giving up: if any adapters were rate-limited and haven't
                 # had their one retry yet, unblock them and try again.
@@ -1373,7 +1405,17 @@ class DownloadEngine:
             # the backup as pre-existing and can never remove it (DMX-5).
             self._stash_for_overwrite(track, output_base, overwrite_stash)
 
+            if best_depth and not restore:
+                # Keep the old file intact through retries. Stage on the same
+                # filesystem so publication is a single atomic rename.
+                destination = output_base
+                stage = scope.enter_context(TemporaryDirectory(
+                    prefix=".antra-", dir=os.path.dirname(output_base) or "."))
+                output_base = os.path.join(stage, "audio")
             for attempt in range(1, self.cfg.max_retries + 1):
+                if restore:
+                    file_path = saved_path
+                    break
                 self._last_attempt_start = time.time()
                 # Snapshot BEFORE the try so the except handler can never see it
                 # unbound, no matter where the attempt fails (v1.1.8 BUG-4).
@@ -1416,7 +1458,10 @@ class DownloadEngine:
                         logger.info(
                             f"  \U0001f501 [Retry {attempt}] [{track_index}/{track_total}] {track.title} ({source_quality})"
                         )
+                    advertised_depth = result.bit_depth
                     candidate_path = adapter.download(result, output_base)
+                    if best_depth and self.transcoder._is_lossy(candidate_path):
+                        raise ValueError("Refusing a lossy substitute for a lossless track")
                     # Probe actual duration before transcoding — used as the
                     # authoritative reference for the truncation check below.
                     # Amazon OPUS streams may be a different edit than the
@@ -1486,13 +1531,15 @@ class DownloadEngine:
                             f"[{adapter.name}] Download appears truncated for {track.title} "
                             f"({truncation_reason})"
                         )
+                    if best_depth:
+                        actual_depth = verified_depth(candidate_path, track.duration_ms, self.cfg.output_format)
                     # Quality verification: if the adapter claimed 24-bit hi-res but
                     # the actual file is 16-bit, discard and try the next source.
                     # Amazon in particular hardcodes bit_depth=24 in search results
                     # but sometimes serves 16-bit streams (track-level quality < album).
                     claimed_bit_depth = getattr(result, "bit_depth", None)
                     if (
-                        claimed_bit_depth is not None
+                        not best_depth and claimed_bit_depth is not None
                         and claimed_bit_depth >= 24
                         and (self.cfg.output_format or "").lower() in {"lossless", "lossless-24", "flac", "alac", "source", ""}
                         and candidate_path.lower().endswith((".flac", ".m4a"))
@@ -1606,6 +1653,15 @@ class DownloadEngine:
                     source_chain[adapter.name] = "delivered an unreadable file"
                     file_path = None
 
+            if (file_path and best_depth and not restore and actual_depth == 16
+                    and advertised_depth != 16):
+                # Keep a verified 16-bit master, even if its source advertised 24.
+                # Never fetch a second known 16-bit copy while one is held.
+                if fallback is None:
+                    fallback = (resolution, file_path, deepcopy(track), destination)
+                excluded_adapters.add(adapter.name)
+                continue
+
             if file_path:
                 # 4. Enrich metadata from winning adapter + free APIs + lyrics + art
                 pre_enrich_snapshot = self._metadata_debug_snapshot(track)
@@ -1655,6 +1711,10 @@ class DownloadEngine:
                         f"  [WARN]  {os.path.basename(file_path)} was saved WITHOUT tags: "
                         "the tag writer failed (see the error above). Re-tag it from the library once the cause is fixed."
                     )
+                if best_depth:
+                    final_path = destination + os.path.splitext(file_path)[1]
+                    os.replace(file_path, final_path)
+                    file_path = final_path
                 if self.cfg.save_cover_art_sidecar:
                     self.tagger.save_cover_art_sidecar(
                         file_path, track, folder=self.organizer.release_folder_for(file_path)

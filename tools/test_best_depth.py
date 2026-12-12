@@ -1,0 +1,127 @@
+"""Offline integration tests. Run python -m unittest tools.test_best_depth."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from antra.core.engine import DownloadEngine, EngineConfig
+from antra.core.lossless_check import verified_depth
+from antra.core.models import AudioFormat, DownloadStatus, SearchResult, TrackMetadata
+from antra.core.resolver import SourceResolver
+from antra.sources.base import BaseSourceAdapter
+from antra.utils.organizer import LibraryOrganizer
+from antra.utils.runtime import get_ffmpeg_exe
+
+
+class Mirror(BaseSourceAdapter):
+    def __init__(self, name, advertised, data, priority=1):
+        self.name, self.advertised, self.data = name, advertised, data
+        self.priority = priority
+        self.calls = 0
+
+    def is_available(self):
+        return True
+
+    def search(self, track):
+        return SearchResult(self.name, track.title, track.artists, track.album,
+                            8000, AudioFormat.FLAC, None, True, None, "123",
+                            similarity_score=1, isrc_match=True, bit_depth=self.advertised)
+
+    def download(self, result, base):
+        self.calls += 1
+        path = Path(base + (".m4a" if self.data[4:8] == b"ftyp" else ".flac"))
+        path.write_bytes(self.data)
+        return str(path)
+
+
+def song():
+    return TrackMetadata("Tone", ["Fixture"], "Offline", duration_ms=8000, isrc="USAAA2600001")
+
+
+class BestDepth(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.data = {}
+        for bits in (16, 24):
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "tone.flac"
+                subprocess.check_call([
+                get_ffmpeg_exe(), "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=8:r=44100",
+                "-sample_fmt", "s16" if bits == 16 else "s32", "-c:a", "flac",
+                str(path)])
+                cls.data[bits] = path.read_bytes()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.org = LibraryOrganizer(self.tmp.name, library_index_enabled=False)
+        enrich = patch("antra.core.metadata_enricher.MetadataEnricher.enrich")
+        enrich.start()
+        self.addCleanup(enrich.stop)
+
+    def engine(self, *sources):
+        return DownloadEngine(SourceResolver(list(sources), "lossless"), self.org,
+                              config=EngineConfig(output_format="lossless", max_retries=1,
+                                                  fetch_lyrics=False, fetch_artwork=False))
+
+    def check_result(self, result, bits):
+        self.assertEqual(result.status, DownloadStatus.COMPLETED, result.error_message)
+        self.assertEqual(verified_depth(result.file_path), bits)
+        self.assertEqual(len(list(Path(self.tmp.name).rglob("*.flac"))), 1)
+
+    def test_album_codec_lock(self):
+        for bits in (16, 24):
+            with self.subTest(bits=bits):
+                engine = self.engine(Mirror("one", bits, self.data[bits]))
+                engine.cfg.output_format = "alac"
+                track = song()
+                track.title = f"ALAC {bits}"
+                track.isrc = None
+                result = engine.download_track(track)
+                self.assertEqual(result.status, DownloadStatus.COMPLETED, result.error_message)
+                self.assertEqual(verified_depth(result.file_path, 8000, "alac"), bits)
+                other = self.engine(Mirror("two", bits, Path(result.file_path).read_bytes()))
+                track.title = f"FLAC {bits}"
+                result = other.download_track(track)
+                self.assertEqual(result.status, DownloadStatus.COMPLETED, result.error_message)
+                self.assertEqual(verified_depth(result.file_path, 8000, "lossless"), bits)
+
+    def test_24_first(self):
+        low = Mirror("one", 16, self.data[16])
+        self.check_result(self.engine(low, Mirror("two", 24, self.data[24], 2)).download_track(song()), 24)
+        self.assertEqual(low.calls, 0)
+
+    def test_unexpected_16_then_24(self):
+        first = Mirror("one", 24, self.data[16])
+        self.check_result(self.engine(first, Mirror("two", None, self.data[24], 2)).download_track(song()), 24)
+        self.assertEqual(first.calls, 1)
+
+    def test_preserve_16_if_next_fails(self):
+        first = Mirror("one", 24, self.data[16])
+        bad = Mirror("two", 24, b"broken", 2)
+        self.check_result(self.engine(first, bad).download_track(song()), 16)
+        self.assertEqual((first.calls, bad.calls), (1, 2))
+
+    def test_parallel_skip(self):
+        src = Mirror("one", 16, self.data[16])
+        engine = self.engine(src)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(engine.download_track, [song(), song()]))
+        self.assertCountEqual([r.status for r in results], [DownloadStatus.COMPLETED, DownloadStatus.SKIPPED])
+        self.assertEqual(src.calls, 1)
+
+    def test_repair_and_skip(self):
+        src = Mirror("one", 16, self.data[16])
+        engine = self.engine(src)
+        first = engine.download_track(song())
+        self.check_result(first, 16)
+        path = Path(first.file_path)
+        path.write_bytes(path.read_bytes()[:200000])
+        before = path.read_bytes()
+        self.assertEqual(self.engine(Mirror("bad", 24, b"bad")).download_track(song()).status, DownloadStatus.FAILED)
+        self.assertEqual(path.read_bytes(), before)
+        self.check_result(engine.download_track(song()), 16)
+        self.assertEqual(engine.download_track(song()).status, DownloadStatus.SKIPPED)
+        self.assertEqual(src.calls, 2)

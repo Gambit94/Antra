@@ -564,6 +564,9 @@ class SourceResolver:
 
 
 
+    def _best_depth(self):
+        return self.preferred_output_format in {"lossless", "flac", "alac"}
+
     def _is_quality_aware_mode(self) -> bool:
         return self.preferred_output_format in {"source", "flac", "lossless", "alac", "lossless-16", "lossless-24", "alac-16", "alac-24"}
 
@@ -765,6 +768,13 @@ class SourceResolver:
         rb, adb = b
         ka = self._lossless_sort_key(ra, ada, track)
         kb = self._lossless_sort_key(rb, adb, track)
+
+        if self._best_depth():
+            # Probe unknown lossless masters before settling for CD quality.
+            def rank(r):
+                return 2 if (r.bit_depth or 0) >= 24 else int(not r.bit_depth)
+            if rank(ra) != rank(rb):
+                return rank(ra) - rank(rb)
 
         # Terms 0-3 (native source match, quality rank, source match, adapter
         # priority) are always comparable and keep their existing precedence.
@@ -1273,7 +1283,8 @@ class SourceResolver:
             # Apple + ALAC + ISRC match → guaranteed winner, return immediately.
             # Apple natively serves ALAC; no point collecting other lossless candidates.
             if (
-                adapter.name == "apple"
+                not self._best_depth()
+                and adapter.name == "apple"
                 and result.isrc_match
                 and self.preferred_output_format in {"alac", "alac-16", "alac-24"}
             ):
@@ -1323,7 +1334,8 @@ class SourceResolver:
                             logger.info("[Resolver] 16-bit mode: Deezer found the track — skipping 24-bit sources")
                             break
                         if (
-                            preferred_album_adapter
+                            not self._best_depth()
+                            and preferred_album_adapter
                             and adapter.name == preferred_album_adapter
                             and (
                                 self._quality_tier(result, adapter) >= 4

@@ -672,8 +672,38 @@ class ExternalMusicFetcher:
 
     # -- TIDAL --------------------------------------------------------------
 
+    @staticmethod
+    def _tidal_pages(fetch):
+        offset = 0
+        while True:
+            page = list(fetch(limit=50, offset=offset))
+            yield from page
+            if len(page) < 50:
+                return
+            offset += len(page)
+
+    def tidal_library(self):
+        if not self.cfg.tidal_enabled:
+            raise ValueError("Connect TIDAL first")
+        user = self._tidal_session().user
+        return {"playlists": [
+            {"name": pl.name, "url": f"https://tidal.com/browse/playlist/{pl.id}"}
+            for pl in self._tidal_pages(user.playlist_and_favorite_playlists)
+            if pl and pl.id
+        ]}
+
     def _fetch_tidal(self, url: str) -> list[TrackMetadata]:
         kind, item_id = self._extract_tidal_kind_id(url)
+
+        if kind == "playlist" and item_id == "favorites":
+            # Internal library entry. Never pass this account request to public mirrors.
+            if not self.cfg.tidal_enabled:
+                raise ValueError("Connect TIDAL to read favorite tracks")
+            favorites = self._tidal_session().user.favorites
+            tracks = [self._tidal_track(t, playlist_name="TIDAL Favorites", playlist_position=i)
+                      for i, t in enumerate(self._tidal_pages(favorites.tracks), 1)]
+            self._stamp_request_kind(tracks, "playlist")
+            return tracks
 
         # Try local Tidal session first (if configured in Settings)
         try:
@@ -700,7 +730,7 @@ class ExternalMusicFetcher:
                 return result
             if kind == "playlist":
                 playlist = session.playlist(item_id)
-                tracks = playlist.tracks()
+                tracks = list(self._tidal_pages(playlist.tracks))
                 result = [
                     self._tidal_track(
                         track,
@@ -1204,6 +1234,8 @@ class ExternalMusicFetcher:
         album = getattr(track, "album", None)
         return TrackMetadata(
             title=getattr(track, "name", "") or "",
+            tidal_track_id=str(track.id) if getattr(track, "id", None) else None,
+            source_service="tidal",
             artists=self._tidal_artist_names(track),
             album=album_title or getattr(album, "name", "") or "",
             album_artists=[album_artist] if album_artist else [],
