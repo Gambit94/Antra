@@ -28,6 +28,17 @@ const listener = String.raw`
 `
 
 export const agentEvents = {
+  markup({ content, filename }) {
+    if (!filename?.replaceAll('\\', '/').endsWith('/src/App.svelte')) return
+    const code = content
+      .replace(/<button\s+class="format-pill format-pill--atmos"[\s\S]*?<\/button>/, '')
+      .replace(/\{#if _fmtBase === 'atmos'\}[\s\S]*?\{\/if\}/, '')
+      .replace('const previousFormat = config.output_format;',
+        "const previousFormat = config.output_format;\n      if (/^atmos/i.test(previousFormat || '')) config.output_format = 'lossless';")
+    if (code.includes("setParentFormat('atmos')") || !code.includes('/^atmos/i.test(previousFormat'))
+      throw new Error('Unexpected format selector or saved format migration')
+    return { code }
+  },
   script({ content, filename }) {
     if (!filename?.replaceAll('\\', '/').endsWith('/src/App.svelte')) return
     const hook = 'EventsOn("backend-event", handleEvent);'

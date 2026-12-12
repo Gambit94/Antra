@@ -9,7 +9,7 @@ from antra.sources.base import BaseSourceAdapter
 
 
 class SourceOrder(unittest.TestCase):
-    def compare(self, qualities, expected, fmt="lossless", excluded=()):
+    def compare(self, qualities, expected, fmt="lossless", excluded=(), unqueried=()):
         track = TrackMetadata("Tone", ["Fixture"], "Test", duration_ms=8000,
                               source_service="apple", source_rule="exclusive")
         adapters = []
@@ -28,7 +28,7 @@ class SourceOrder(unittest.TestCase):
         result = resolver.resolve(track, set(excluded))
         self.assertEqual(result[1].name, expected)
         for a in adapters:
-            self.assertEqual(a.search.call_count, int(a.name not in excluded))
+            self.assertEqual(a.search.call_count, int(a.name not in excluded and a.name not in unqueried))
 
     def test_equal_quality(self):
         for names in permutations(["apple", "tidal_mirror", "qobuz_mirror"]):
@@ -44,3 +44,18 @@ class SourceOrder(unittest.TestCase):
         sources = dict(apple=(16, 44100), qobuz=(16, 44100), tidal=(0, None))
         self.compare(sources, "qobuz")
         self.compare(sources, "apple", excluded=("qobuz", "tidal"))
+
+    def test_amazon_only_when_needed(self):
+        sources = dict(amazon=(24,192000), tidal=(16,44100), apple=(16,44100), qobuz=(16,44100))
+        self.compare(sources, "tidal", unqueried=("amazon",))
+        self.compare(sources, "amazon", excluded=("tidal","apple","qobuz"))
+        self.compare(dict(amazon=(16,44100), tidal=(0,None)), "amazon")
+
+    def test_direct_tidal_tie(self):
+        self.compare(dict(tidal_mirror=(24,96000), tidal=(24,96000)), "tidal")
+        self.compare(dict(tidal_mirror=(24,96000), tidal=(16,44100)), "tidal_mirror")
+
+    def test_disabled_atmos(self):
+        for fmt in ("atmos","atmos-apple","atmos-amazon","atmos-tidal","ATMOS"):
+            with self.assertRaisesRegex(ValueError,"disabled"):
+                SourceResolver([],fmt)

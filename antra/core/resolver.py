@@ -54,7 +54,7 @@ _RESOLVE_GRACE_S = float(os.environ.get("ANTRA_RESOLVE_GRACE_S", "12"))
 
 # Search direct and mirror adapters together. Only the service breaks a quality tie.
 LOSSLESS_ORDER = {"tidal": 0, "tidal_mirror": 0, "hifi": 0,
-                  "qobuz": 1, "qobuz_mirror": 1, "apple": 2}
+                  "qobuz": 1, "qobuz_mirror": 1, "apple": 2, "amazon": 3}
 
 
 class SourceResolver:
@@ -97,6 +97,8 @@ class SourceResolver:
         strict_matching: bool = False,
         provider_stats=None,
     ):
+        if (preferred_output_format or "").strip().lower().startswith("atmos"):
+            raise ValueError("Atmos downloads are disabled. Choose FLAC or ALAC.")
         available_adapters = [a for a in adapters if a.is_available()]
         if preserve_input_order:
             self.adapters = available_adapters
@@ -789,7 +791,8 @@ class SourceResolver:
                 depth = bits if bits >= 24 else (23 if not bits else bits)
                 return (depth, r.sample_rate_hz or 0,
                         -LOSSLESS_ORDER.get(adapter.name, 3),
-                        r.isrc_match, r.similarity_score, -adapter.priority)
+                        r.isrc_match, r.similarity_score, adapter.name == "tidal",
+                        -adapter.priority)
             left, right = rank(ra, ada), rank(rb, adb)
             return (left > right) - (left < right)
 
@@ -1172,6 +1175,8 @@ class SourceResolver:
         _first_at: dict[str, float] = {}
 
         def _parallel_ok(a: BaseSourceAdapter) -> bool:
+            if self._best_depth() and a.name == "amazon":
+                return False  # Search Amazon only if no primary passes the gates.
             if getattr(a, "always_lossy", False) or self._should_skip_adapter_for_track(track, a):
                 return False
             if a.name == "amazon" and _amazon_asin_prequeried:
@@ -1204,6 +1209,8 @@ class SourceResolver:
             return a.search(track)
 
         for adapter in resolve_order:
+            if self._best_depth() and adapter.name == "amazon" and lossless_candidates:
+                continue
             if self._should_skip_adapter_for_track(track, adapter):
                 logger.debug(
                     "[Resolver] Skipping %s for '%s' — filtered by source-specific rule",
