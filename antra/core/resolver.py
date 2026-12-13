@@ -21,6 +21,7 @@ from typing import Optional
 
 from antra.core.models import TrackMetadata, SearchResult
 from antra.core.track_watch import background
+from antra.core.reliability import version_conflict, report as queue_report, allowed, enabled_providers
 from antra.sources.base import BaseSourceAdapter, RateLimitedError
 from antra.utils.matching import duration_close, version_mismatch
 
@@ -54,8 +55,9 @@ _RESOLVE_GRACE_S = float(os.environ.get("ANTRA_RESOLVE_GRACE_S", "12"))
 
 
 # Search direct and mirror adapters together. Only the service breaks a quality tie.
+QUALITY_GRACE = 20.0
 LOSSLESS_ORDER = {"tidal": 0, "tidal_mirror": 0, "hifi": 0,
-                  "qobuz": 1, "qobuz_mirror": 1, "apple": 2, "amazon": 3}
+                  "qobuz": 1, "qobuz_mirror": 1, "apple": 2, "deezer": 3, "deezer_mirror": 3, "amazon": 4}
 
 
 class SourceResolver:
@@ -542,7 +544,7 @@ class SourceResolver:
         adapter: BaseSourceAdapter,
     ) -> bool:
         if getattr(track, "amazon_asin", None):
-            amazon_excluded = "amazon" in getattr(self, "_current_excluded_for_track", set())
+            amazon_excluded = "amazon" in getattr(self._report_tls, "excluded", set())
             if not amazon_excluded:
                 # In quality-aware (lossless) mode, don't restrict to Amazon-only —
                 # we want to query Qobuz/HiFi as well so the best-quality source wins.
@@ -571,7 +573,7 @@ class SourceResolver:
         # where Deezer is explicitly the preferred first-choice source for all tracks,
         # or an MP3/AAC job, where Deezer serves native MP3 320 or a FLAC to transcode.
         if adapter.name in {"deezer", "deezer_mirror"}:
-            if self._is_lossless16_mode() or lossy_mode:
+            if self._is_lossless16_mode() or lossy_mode or (self._best_depth() and os.getenv("ANTRA_PROVIDER_CONFIG")):
                 return False
             return (getattr(track, "source_service", None) or "").lower() != "deezer"
         return False
@@ -947,6 +949,8 @@ class SourceResolver:
         """
         if track is None:
             return True
+        if version_conflict(track.title, result.title):
+            return False
         if track.duration_ms and result.duration_ms:
             expected_s = track.duration_ms / 1000.0
             actual_s = result.duration_ms / 1000.0
@@ -1103,8 +1107,10 @@ class SourceResolver:
           highest bit-depth/sample-rate result wins. Amazon sometimes claims 24-bit but
           delivers 16-bit streams; Qobuz/HiFi may have true hi-res for the same track.
         """
-        excluded = excluded_adapters or set()
-        self._current_excluded_for_track = set(excluded)
+        choices = enabled_providers()
+        excluded = set(excluded_adapters or ())
+        excluded.update(a.name for a in self.adapters if not allowed(a.name, choices))
+        self._report_tls.excluded = excluded
         report: dict[str, str] = {}
         self._report_tls.data = report
 
@@ -1212,7 +1218,40 @@ class SourceResolver:
                     return fut.result()
             return a.search(track)
 
-        for adapter in resolve_order:
+        def ready_order():
+            if not self._best_depth():
+                yield from resolve_order
+                return
+            # Start all primaries before waiting. Consume completed futures first,
+            # even if the highest-priority provider has not responded yet.
+            pending = {}
+            for provider in resolve_order:
+                if _parallel_ok(provider):
+                    future = background(bounded_search, provider)
+                    _futs[provider.name] = future
+                    pending[future] = provider
+            deadline = None
+            while pending:
+                if lossless_candidates and deadline is None:
+                    deadline = time.monotonic() + QUALITY_GRACE
+                left = None if deadline is None else max(0, deadline - time.monotonic())
+                done, _ = concurrent.futures.wait(pending, timeout=left,
+                                                  return_when=concurrent.futures.FIRST_COMPLETED)
+                if not done:
+                    for provider in pending.values():
+                        report[provider.name] = "search timed out"
+                        queue_report(slow=provider.name)
+                    break
+                for future in list(pending):
+                    if future in done:
+                        yield pending.pop(future)
+            for provider in resolve_order:
+                if provider.name not in _futs:
+                    yield provider
+
+        for adapter in ready_order():
+            if adapter.name in excluded:
+                continue
             if self._best_depth() and adapter.name == "amazon" and lossless_candidates:
                 continue
             if self._should_skip_adapter_for_track(track, adapter):
@@ -1293,6 +1332,9 @@ class SourceResolver:
                 logger.warning(f"[Resolver] {adapter.name} search error: {e}")
                 continue
 
+            if result is not None and version_conflict(track.title, result.title):
+                report[adapter.name] = "different version"
+                continue
             if result is None:
                 report[adapter.name] = "no catalog match"
                 logger.info(f"[Resolver] {adapter.name} — no match found for: {track.title}")

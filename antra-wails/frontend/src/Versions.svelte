@@ -49,10 +49,10 @@
         <header><h3>{group.copies[0].title} · {group.copies[0].artist}</h3>
           <button disabled={busy} on:click={() => { pending = ''; data = {...data, groups: data.groups.filter(g => g.id !== group.id)}; }}>Keep all</button>
         </header>
-        {#if !group.comparable}<p>Lengths differ by more than two seconds. Both versions are protected.</p>{/if}
+        {#if group.conflict}<p>Matching FLAC audio checksums, different recording IDs. Check the edition labels. All copies are protected.</p>{:else if !group.comparable}<p>Lengths differ by more than two seconds. Both versions are protected.</p>{/if}
         {#each group.copies as row, i}
           <div class="copy">
-            <div><strong>{row.album}</strong><small>{row.path}</small></div>
+            <div><strong>{row.album}</strong><small>{row.path}</small>{#if group.conflict}<small>{row.key}</small>{/if}</div>
             <span>{row.bits}-bit · {row.hz/1000} kHz<small>{row.codec} · {row.seconds}s</small></span>
             <button disabled={!group.comparable || busy || downloading} on:click={() => pending = group.id + i}>Keep this</button>
           </div>

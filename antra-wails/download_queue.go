@@ -608,13 +608,39 @@ func failedResult(event map[string]interface{}) bool {
 	return failed > 0 || message != ""
 }
 
+// Checkpoint only confirmed releases. Copy on write so snapshots and the
+// running command retain their own URL lists. Keep the last link until exit.
+func (q *downloadQueue) checkpoint(url string) error {
+ q.mu.Lock()
+ defer q.mu.Unlock()
+ i := q.indexLocked(q.runningID)
+ if i < 0 || len(q.items[i].URLs) < 2 { return nil }
+ urls := q.items[i].URLs
+ for n, link := range urls {
+  if link == url {
+   q.items[i].URLs = append(append([]string{}, urls[:n]...), urls[n+1:]...)
+   if err := q.saveLocked(); err != nil {
+    q.items[i].URLs = urls
+    return err
+   }
+   break
+  }
+ }
+ return nil
+}
+
 func (q *downloadQueue) finish(id, status string, shuttingDown bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if id == "" || shuttingDown {
 		return
 	}
-	if i := q.indexLocked(id); i >= 0 && status != "completed" {
+    if i := q.indexLocked(id); i >= 0 && status == "storage" {
+        q.runningID = ""
+        q.items[i].State = QueueStateQueued
+        q.items[i].Interrupted = true
+        q.paused = true
+    } else if i >= 0 && status != "completed" {
 		q.runningID = ""
 		q.items[i].State = QueueStateFailed
 		q.items[i].LastFailure = time.Now().UTC().Format(time.RFC3339)
@@ -661,4 +687,12 @@ func (q *downloadQueue) waitingPosition(id string) int {
 		}
 	}
 	return 0
+}
+
+func completeRelease(event map[string]any) bool {
+	if event["type"] != "playlist_summary" || failedResult(event) { return false }
+	total, _ := event["total"].(float64)
+	saved, _ := event["downloaded"].(float64)
+	skipped, _ := event["skipped"].(float64)
+	return total > 0 && saved+skipped == total
 }

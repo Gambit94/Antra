@@ -1,5 +1,6 @@
 """Bound idle time independently for each song. No timer runs in the queue."""
 from concurrent.futures import Future, wait
+from antra.core.reliability import report
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -59,10 +60,12 @@ class TrackWatch:
 
     def run(self, phase, fn, *args, folder=None, source=None, **kwargs):
         self.check(phase, source)
+        report(phase=phase, provider=source)
         return self.await_result(background(fn, *args, **kwargs), phase, folder, source)
 
     def await_result(self, future, phase, folder=None, source=None):
         peak = 0
+        sampled = time.monotonic()
         while not future.done():
             remaining = self.last + IDLE_SECONDS - time.monotonic()
             if wait([future], timeout=max(0, min(1, IDLE_SECONDS / 5, remaining))).done:
@@ -70,6 +73,9 @@ class TrackWatch:
             if folder:
                 size = written(folder)
                 if size > peak:
+                    now = time.monotonic()
+                    report(phase=phase, provider=source, speed=(size-peak)/max(.001, now-sampled))
+                    sampled = now
                     peak = size
                     self.progress()
             if self.controller and self.controller.is_cancelled():

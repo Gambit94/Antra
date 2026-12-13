@@ -37,5 +37,9 @@ if __name__ == "__main__":
     elif "--tidal-library" in sys.argv[1:]:
         print(json.dumps(tidal_library(sys.argv[1:])), flush=True)
     else:
-        from antra.json_cli import main
-        main()
+        import os
+        from antra import json_cli
+        if os.environ.get("ANTRA_QUEUE_METRICS") == "1":
+            from antra.core.desktop_queue import DesktopQueue
+            json_cli.AntraService = DesktopQueue
+        json_cli.main()

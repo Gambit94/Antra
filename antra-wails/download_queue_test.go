@@ -374,3 +374,17 @@ func TestQueueFailedImportRecovery(t *testing.T) {
 	if !failedResult(map[string]interface{}{"type":"playlist_summary","failed":float64(1)}) ||
 		failedResult(map[string]interface{}{"type":"playlist_summary","failed":float64(0)}) { t.Fatal("partial result") }
 }
+
+func TestQueueResumeOnlyPendingReleases(t *testing.T) {
+	dir := t.TempDir()
+	q := reopen(t, dir)
+	it := mustAdd(t, q, "https://tidal.com/album/1", "https://tidal.com/album/2")
+	if _, ok := q.claimNext(false); !ok { t.Fatal("claim") }
+	if err := q.checkpoint(it.URLs[0]); err != nil { t.Fatal(err) }
+	if len(it.URLs) != 2 { t.Fatal("modified snapshot") }
+	q.finish(it.ID, "storage", false)
+	s := q.snapshot()
+	if !s.Paused || s.Items[0].State != QueueStateQueued { t.Fatal("unsafe pause") }
+	next := reopen(t, dir).snapshot().Items[0]
+	if len(next.URLs) != 1 || next.URLs[0] != it.URLs[1] { t.Fatal(next) }
+}

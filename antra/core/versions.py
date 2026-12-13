@@ -34,7 +34,10 @@ def inspect_audio(path, root):
     else:
         return None
     stat = path.stat()
-    return dict(key=key, title=tag("title", "©nam") or path.stem, artist=tag("artist", "©ART"),
+    audio_id = None
+    if flac and audio.info.md5_signature:
+        audio_id = f"{audio.info.md5_signature:032x}/{audio.info.sample_rate}/{audio.info.channels}/{audio.info.bits_per_sample}"
+    return dict(key=key, audio_id=audio_id, title=tag("title", "©nam") or path.stem, artist=tag("artist", "©ART"),
                 album=tag("album", "©alb") or path.parent.name, path=path.relative_to(root).as_posix(),
                 codec="FLAC" if flac else "ALAC", bits=audio.info.bits_per_sample,
                 hz=audio.info.sample_rate, seconds=round(audio.info.length, 2),
@@ -67,7 +70,17 @@ def inventory(root):
         copies.sort(key=lambda r: (-r["bits"], -r["hz"], r["path"]))
         duration = [r["seconds"] for r in copies]
         groups.append(dict(id=digest(copies), copies=copies, comparable=max(duration)-min(duration) <= 2))
-    groups.sort(key=lambda g: g["copies"][0]["title"].casefold())
+    by_audio = defaultdict(list)
+    for rows in tracks.values():
+        for row in rows:
+            if row["audio_id"]:
+                by_audio[row["audio_id"]].append(row)
+    for rows in by_audio.values():
+        if len({r["key"] for r in rows}) > 1:
+            rows.sort(key=lambda r: r["path"])
+            groups.append(dict(id=digest(["audio", rows]), copies=rows,
+                               comparable=False, conflict=True))
+    groups.sort(key=lambda g: (not g.get("conflict"), g["copies"][0]["title"].casefold()))
     return groups, playlists, unreadable
 
 
@@ -158,6 +171,6 @@ def review(directory, request, state_dir):
         except Exception:
             restore(root, journal)
             raise
-        groups.remove(group)
+        groups, _, unreadable = inventory(root)
         journals.append(journal)
     return dict(groups=groups, unreadable=unreadable, undo=bool(journals))

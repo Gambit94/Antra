@@ -18,6 +18,7 @@ from typing import Callable, Optional
 from mutagen import File as MutagenFile
 
 from antra.core.lossless_check import verified_depth
+from antra.core.reliability import cached_check, check_space, LowSpace, report as queue_report, allowed, enabled_providers
 from antra.core.control import DownloadController
 from antra.core.track_watch import TrackStalled, TrackWatch, background
 from antra.core.events import EngineEvent, EngineEventType
@@ -677,8 +678,10 @@ class DownloadEngine:
                 threshold=self.cfg.verify_audio_threshold,
             )
         except Exception as exc:  # noqa: BLE001 - verification must never fail a good download
+            queue_report(verification="inconclusive")
             logger.debug("  [VERIFY] check failed for %s: %s", getattr(track, "title", ""), exc)
             return None
+        queue_report(verification=result.verdict)
         if result.is_mismatch:
             logger.info("  [VERIFY] %s: rejected, %s", track.title, result.reason)
             return (
@@ -1217,7 +1220,9 @@ class DownloadEngine:
                 stat = os.stat(existing)
                 stamp = (existing, stat.st_mtime_ns, stat.st_size, track.duration_ms)
                 if not reused or stamp not in self._verified_playlist_paths:
-                    verified_depth(existing, track.duration_ms)
+                    watch.run("existing file verification", cached_check, existing,
+                              track.duration_ms, verified_depth)
+                    watch.progress()
                     if reused:
                         self._verified_playlist_paths.add(stamp)
             except ValueError as exc:
@@ -1314,18 +1319,22 @@ class DownloadEngine:
             # later iteration resolves fresh. Popping makes it single-use, so a
             # retry that leaves the excluded set empty still resolves fresh.
             prefetched = self._take_prefetched(track_index) if not all_excluded and track_index not in self._deferred_sources else None
+            if prefetched is not None and prefetched[2] != enabled_providers():
+                prefetched = None
             if prefetched is not None:
                 # The report was captured in the prefetch thread. It has to be
                 # carried with the resolution because last_resolve_report() is
                 # thread-local — reading it here would return this worker's own,
                 # which never ran a search and is empty.
-                resolution, resolve_report = prefetched
+                resolution, resolve_report, _ = prefetched
             else:
                 resolution, resolve_report = watch.run("source search", resolve, all_excluded)
             # Merge this cycle's search outcomes (no-match / search-error / found)
             # into the running chain. Excluded adapters aren't re-searched, so a
             # prior download-failure reason for them is preserved; the selected
             # adapter's "found" entry is overridden below if its download fails.
+            if resolution and not allowed(resolution[1].name, enabled_providers()):
+                continue
             source_chain.update(resolve_report)
             restore = fallback and (
                 (not resolution and not (rate_limited_adapters - rate_limited_retried))
@@ -1481,6 +1490,9 @@ class DownloadEngine:
                             f"  \U0001f501 [Retry {attempt}] [{track_index}/{track_total}] {track.title} ({source_quality})"
                         )
                     advertised_depth = result.bit_depth
+                    if not allowed(adapter.name, enabled_providers()):
+                        raise ValueError("Provider disabled in Downloads")
+                    check_space(output_base)
                     candidate_path = watch.transfer(adapter, result, output_base)
                     if best_depth and self.transcoder._is_lossy(candidate_path):
                         raise ValueError("Refusing a lossy substitute for a lossless track")
@@ -1589,14 +1601,15 @@ class DownloadEngine:
                     # preview; only a positive mismatch rejects the file, a
                     # missing preview or tool leaves the download untouched.
                     if self.cfg.verify_audio:
-                        verify_reason = self._audio_verification_problem(candidate_path, track)
+                        verify_reason = watch.run("fingerprint", self._audio_verification_problem,
+                                                  candidate_path, track)
                         if verify_reason is not None:
                             self._discard_file(candidate_path)
                             raise RuntimeError(f"[{adapter.name}] {verify_reason}")
                     file_path = candidate_path
                     watch.progress()
                     break
-                except TrackStalled:
+                except (LowSpace, TrackStalled):
                     self._cleanup_failed_attempt(output_base, _attempt_snapshot)
                     raise
                 except Exception as e:
@@ -1994,6 +2007,7 @@ class DownloadEngine:
                     pass
 
                 try:
+                    choices = enabled_providers()
                     resolution = self.resolver.resolve(track, excluded_adapters=set())
                     # last_resolve_report() is thread-local, so it must be
                     # captured here, in the thread that did the resolving.
@@ -2011,7 +2025,7 @@ class DownloadEngine:
                     continue
 
                 with self._prefetch_lock:
-                    self._prefetched[index + 1] = (resolution, report)
+                    self._prefetched[index + 1] = (resolution, report, choices)
             finally:
                 with self._prefetch_lock:
                     self._prefetch_inflight -= 1
@@ -2388,6 +2402,11 @@ class DownloadEngine:
             )
             try:
                 return index, self.download_track(track, track_index=index + 1, track_total=total)
+            except LowSpace as exc:
+                self._output_lost_message = str(exc)
+                self._output_lost.set()
+                return index, DownloadResult(track=track, status=DownloadStatus.CANCELLED,
+                                             error_message=str(exc))
             except TrackStalled as exc:
                 if self.controller and self.controller.is_cancelled():
                     return index, DownloadResult(track=track, status=DownloadStatus.CANCELLED)

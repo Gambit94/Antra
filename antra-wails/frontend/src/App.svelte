@@ -1488,6 +1488,29 @@
     }
     setDownloadSources(selected.length ? selected : ['auto']);
   }
+  let savingProviders = false;
+  let providerWarning = '';
+  $: activeProviders = selectedDownloadSources.includes('auto')
+      ? concreteDownloadSources : selectedDownloadSources;
+
+  async function quickProvider(value: string) {
+    if (savingProviders) return;
+    const previous = [...selectedDownloadSources];
+    const next = value === 'auto' ? ['auto'] : concreteDownloadSources.filter(
+      key => key === value ? !activeProviders.includes(key) : activeProviders.includes(key));
+    if (!next.length) return;
+    savingProviders = true;
+    providerWarning = '';
+    setDownloadSources(next);
+    try {
+      await SaveConfig(config);
+    } catch (error) {
+      setDownloadSources(previous);
+      providerWarning = 'Could not save providers. Your previous selection is still active.';
+    } finally {
+      savingProviders = false;
+    }
+  }
   const formatOptions = [
     { value: 'lossless', name: 'FLAC', label: 'opts.format.lossless' },
     { value: 'alac',     name: 'ALAC', label: 'opts.format.alac' },
@@ -2628,7 +2651,38 @@
     return `<div style="font-family:var(--font-mono);font-size:13px;line-height:1.7;margin-top:8px">${lines.join('<br>')}</div>`;
   }
 
+  let activity: any = {};
+  let activityClock = Date.now();
+  onMount(() => {
+    const ticker = setInterval(() => { if (isDownloading) activityClock = Date.now(); }, 1000);
+    return () => clearInterval(ticker);
+  });
+
   function handleEvent(payload: any) {
+    if (payload.type === 'queue_job_started') {
+      activity = { phase: 'Preparing', at: Date.now(), retries: 0, saved: 0, skipped: 0, uncertain: 0 };
+    }
+    if (payload.type === 'queue_metrics') {
+      if (payload.phase) {
+        activity.phase = payload.phase;
+        activity.provider = payload.provider || '';
+        activity.speed = payload.speed || 0;
+        activity.at = Date.now();
+      }
+      if (payload.free != null) activity.free = payload.free;
+      if (payload.low_space) activity.low = true;
+      if (payload.slow) activity.slow = payload.slow;
+      if (payload.verification && payload.verification !== 'match') activity.uncertain = (activity.uncertain || 0) + 1;
+      return;
+    }
+    if (payload.type === 'event') {
+      if (payload.name === 'track_completed') activity.saved = (activity.saved || 0) + 1;
+      if (payload.name === 'track_skipped') activity.skipped = (activity.skipped || 0) + 1;
+      if (payload.name === 'track_deferred') {
+        activity.retries = (activity.retries || 0) + 1;
+        activity.reason = payload.payload?.message;
+      }
+    }
     // v2.0.0 SF-1 — queue events ride the same channel as process output so
     // queue_job_started is guaranteed to arrive before that job's tracklist.
     if (payload.type === 'queue_changed') {
@@ -2744,6 +2798,11 @@
       isDownloading = false;
       awaitingTracklist = false;   // PORT-4 — ended before any tracklist arrived
       Object.keys(activeTracks).forEach(clearTrackInterval);
+      if (payload.status === 'storage') {
+        activity.low = true;
+        addLog('warning', 'Queue paused. Free at least 5 GiB on the music volume and resume.');
+        return;
+      }
       if (payload.status === 'cancelled') {
         trackOrder = [];
         trackLabels = {};
@@ -5165,6 +5224,36 @@
             {/each}
           </ul>
         </details>
+      {/if}
+      <div class="quick-providers" role="group" aria-label="Download providers">
+        <strong>Sources</strong>
+        {#each downloadSourceOptions.slice(1) as src}
+          <button type="button" class="format-pill" class:active={activeProviders.includes(src.value)}
+            aria-pressed={activeProviders.includes(src.value)}
+            disabled={savingProviders || (activeProviders.length === 1 && activeProviders.includes(src.value))}
+            title={src.value === 'amazon' ? 'Fallback when primary sources have no match' : src.label}
+            on:click={() => quickProvider(src.value)}>
+            {#if src.icon}<img src={src.icon} alt="" width="15" height="15" />{/if}
+            {src.label} {activeProviders.includes(src.value) ? '✓' : 'Off'}
+          </button>
+        {/each}
+        <button class="format-pill" disabled={savingProviders} on:click={() => quickProvider('auto')}>Enable all</button>
+      </div>
+      {#if providerWarning}<small role="alert">{providerWarning}</small>{/if}
+      {#if activity.low}
+        <div class="queue-panel queue-panel-attn" role="alert">Storage low · Free at least 5 GiB on the music drive, then resume. Your remaining releases are saved.</div>
+      {:else if isDownloading && activity.phase}
+        <div class="queue-panel" aria-label="Download activity">
+          <div class="queue-head" style="flex-wrap:wrap; gap:.6rem">
+            <strong style="text-transform:capitalize">{activity.phase} {activity.provider || ''}</strong>
+            {#if activity.speed && activityClock - activity.at < 3000}<span>{(activity.speed / 1048576).toFixed(1)} MiB/s</span>{/if}
+            <span>{Math.max(0, Math.floor((activityClock - activity.at)/1000))}s since update</span>
+            {#if activity.free != null}<span>{(activity.free / 1073741824).toFixed(1)} GiB free</span>{/if}
+          </div>
+          <small>{activity.saved} saved · {activity.skipped} existing · {activity.retries} deferred · {activity.uncertain} unconfirmed checks</small>
+          {#if activity.slow}<small> · Last slow source: {activity.slow}</small>{/if}
+          {#if activity.reason}<div><small>{activity.reason}</small></div>{/if}
+        </div>
       {/if}
       {#if queueWaiting.length > 0}
         <div class="queue-panel" class:queue-panel-attn={queuePaused} role="region" aria-label="{$t('app.download_queue')}">
@@ -9561,6 +9650,10 @@
     user-select: none;
   }
   .format-pill:hover { border-color: rgba(0,255,204,0.3); color: #aaa; }
+  .quick-providers { display:flex; gap:6px; flex-wrap:wrap; align-items:center; padding:6px 0; font-size:12px; }
+  .quick-providers button { display:inline-flex; align-items:center; gap:5px; }
+  .quick-providers img { border-radius:4px; object-fit:contain; }
+  .quick-providers button:not(.active) { opacity:.78; }
   .format-pill.active {
     border-color: rgba(0,255,204,0.5);
     background: rgba(0,255,204,0.08);

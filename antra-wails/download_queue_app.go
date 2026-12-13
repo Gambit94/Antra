@@ -140,6 +140,7 @@ func (a *App) runQueueItem(it QueueItem) error {
 		return fail(err)
 	}
 
+	env = append(env, "ANTRA_QUEUE_METRICS=1")
 	args := baseArgs
 	tempPath := ""
 	if kindHasPayload(it.Kind) {

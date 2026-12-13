@@ -79,7 +79,7 @@ class Workflow(unittest.TestCase):
     @patch("antra.core.beets_register.BeetsWriter")
     @patch("antra.core.release_tags.lookup", return_value=None)
     @patch("antra.core.metadata_enricher.MetadataEnricher.enrich")
-    def test_playlist_references_an_album_from_an_earlier_run(self, enrich, lookup, writer):
+    def test_named_playlist_album_gets_its_own_copy(self, enrich, lookup, writer):
         data = self.root.parent / "source.flac"
         subprocess.run([get_ffmpeg_exe(), "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=8",
                         "-sample_fmt", "s16", str(data)], check=True)
@@ -96,14 +96,14 @@ class Workflow(unittest.TestCase):
         t = song()
         t.album, t.track_number, t.request_kind, t.playlist_name = "Hits", 4, "playlist", "Car"
         result = run().download_playlist([t], complete_playlist=True)[0]
-        self.assertEqual(result.status, DownloadStatus.SKIPPED)
-        self.assertEqual(source.calls, 1)
-        self.assertFalse(lookup.called)
+        self.assertEqual(result.status, DownloadStatus.COMPLETED)
+        self.assertEqual(source.calls, 2)
+        self.assertNotEqual(album.file_path, result.file_path)
         ref = (self.root / "Car.m3u8").read_text().splitlines()[1]
-        self.assertEqual(self.root.resolve() / ref, Path(album.file_path).resolve())
+        self.assertEqual(self.root.resolve() / ref, Path(result.file_path).resolve())
         self.assertEqual(before, Path(album.file_path).read_bytes())
         t.request_kind, t.playlist_name, t.genres = "album", None, ["Rock"]
-        self.assertEqual(run().download_track(t).status, DownloadStatus.COMPLETED)
+        self.assertEqual(run().download_track(t).status, DownloadStatus.SKIPPED)
         self.assertEqual(source.calls, 2)
 
     @patch("antra.core.beets_register.BeetsWriter")

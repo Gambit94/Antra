@@ -468,7 +468,9 @@ class LibraryOrganizer:
         return build_track_stem(track, self.filename_preferences, track_number=track_number, disc_number=disc_number)
 
     def playlist_recording(self, track):
-        """Cross-release reuse belongs exclusively to a playlist reference."""
+        """A named album always owns a separate copy, even in a playlist."""
+        if self.full_albums and self._release_fields(track.album, track.upc, None, None)["album"]:
+            return None
         if not track.playlist_name or not self.playlist_in_library_mode or track.request_kind == "album":
             return None
         with self._playlist_index_lock:

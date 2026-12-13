@@ -649,6 +649,7 @@ func (a *App) startBackendProcess(
 
 	go func() {
 		partial := false
+		storage := false
 		scanner := bufio.NewScanner(stdout)
 		// Large playlist metadata events can exceed Scanner's default 64 KiB cap.
 		// Raise it so 1000+ track payloads still reach the frontend intact.
@@ -690,7 +691,19 @@ func (a *App) startBackendProcess(
 			// Parse JSON line and re-emit via Wails
 			var payload map[string]interface{}
 			if err := json.Unmarshal([]byte(line), &payload); err == nil {
-				partial = partial || failedResult(payload)
+                if payload["type"] == "queue_metrics" && payload["low_space"] == true {
+                    storage = true
+                }
+                if onEnd != nil && !storage && completeRelease(payload) {
+                    if link, ok := payload["url"].(string); ok {
+                        if err := a.dq().checkpoint(link); err != nil {
+                            wailsRuntime.EventsEmit(a.ctx, "backend-event", map[string]any{
+                                "type":"log", "level":"error", "message":"Could not save release progress. Check available disk space.",
+                            })
+                        }
+                    }
+                }
+                partial = partial || failedResult(payload)
 				// issue #75 — swap the filesystem paths for an opaque id before
 				// this reaches the webview. See playlist_orphans.go.
 				if payload["type"] == "playlist_orphans" {
@@ -722,7 +735,9 @@ func (a *App) startBackendProcess(
 		status := "completed"
 		if ctx.Err() == context.Canceled {
 			status = "cancelled"
-		} else if partial || scanErr != nil || err != nil {
+        } else if storage {
+            status = "storage"
+        } else if partial || scanErr != nil || err != nil {
 			status = "failed"
 		}
 
@@ -747,9 +762,16 @@ func (a *App) startBackendProcess(
 		}
 		wailsRuntime.EventsEmit(a.ctx, "backend-event", map[string]interface{}{
 			"type":   "process_ended",
-			"status": status,
-		})
-	}()
+            "status": status,
+        })
+        // The UI has first refusal for manual retries. A lost webview event
+        // must not leave a healthy queue idle indefinitely.
+        if onEnd != nil && (status == "completed" || status == "failed") {
+            time.AfterFunc(3*time.Second, func() {
+                if a.ctx.Err() == nil { a.StartNextQueued() }
+            })
+        }
+    }()
 
 	return nil
 }
@@ -1940,7 +1962,7 @@ func (a *App) resolveBackendCommand(playlists []string) (string, []string, strin
 	if isSupporter {
 		maxWorkers = "4"
 	}
-	extraEnv := []string{"PYTHONUTF8=1", "ANTRA_MAX_WORKERS=" + maxWorkers}
+	extraEnv := []string{"PYTHONUTF8=1", "ANTRA_PROVIDER_CONFIG=" + getConfigPath(), "ANTRA_MAX_WORKERS=" + maxWorkers}
 	if mirrorKey != "" {
 		extraEnv = append(extraEnv, "ANTRA_MIRROR_API_KEY="+mirrorKey)
 	}
@@ -1988,6 +2010,10 @@ func (a *App) resolveBackendCommand(playlists []string) (string, []string, strin
 		)
 	}
 
+	entry := filepath.Join(filepath.Dir(jsonCliScript), "desktop_entry.py")
+	if _, statErr := os.Stat(entry); statErr == nil {
+		jsonCliScript = entry
+	}
 	args := []string{jsonCliScript}
 	args = append(args, playlists...)
 	args = append(args, "--config", getConfigPath())
