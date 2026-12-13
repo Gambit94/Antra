@@ -19,6 +19,7 @@ from mutagen import File as MutagenFile
 
 from antra.core.lossless_check import verified_depth
 from antra.core.control import DownloadController
+from antra.core.track_watch import TrackStalled, TrackWatch, background
 from antra.core.events import EngineEvent, EngineEventType
 from antra.core.models import AudioFormat, TrackMetadata, DownloadResult, DownloadStatus
 from antra.core.resolver import SourceResolver
@@ -154,6 +155,7 @@ class DownloadEngine:
         event_callback: Optional[Callable[[EngineEvent], None]] = None,
         controller: Optional[DownloadController] = None,
     ):
+        self._deferred_sources = {}
         self._release_jobs = {}
         self._verified_playlist_paths = set()
         self._track_locks = [threading.RLock() for _ in range(257)]
@@ -195,7 +197,6 @@ class DownloadEngine:
         # resolve attempt for that track (see _take_prefetched).
         self._prefetched: dict[int, tuple] = {}
         self._prefetch_lock = threading.Lock()
-        self._prefetch_pool: Optional[ThreadPoolExecutor] = None
         self._prefetch_stop = threading.Event()
         # How far behind the current track an unclaimed entry may sit before it
         # is pruned; set from max_workers when prefetching starts.
@@ -1159,7 +1160,7 @@ class DownloadEngine:
         """Full pipeline for a single track."""
         job = self._release_jobs.get(id(track))
         if job and not self.organizer.playlist_recording(track):
-            job.run()
+            TrackWatch(self.controller).run("release metadata", job.run)
         # Serialize overlapping identities, while unrelated tracks still run in parallel.
         with ExitStack() as scope:
             if self.cfg.output_format in {"lossless", "flac", "alac"}:
@@ -1205,6 +1206,7 @@ class DownloadEngine:
         overwrite_stash: dict[str, str],
         scope: ExitStack,
     ) -> DownloadResult:
+        watch = TrackWatch(self.controller)
         # 1. Resume check — only skip if the existing file meets the current output format.
         best_depth = self.cfg.output_format in {"lossless", "flac", "alac"}
         reused = self.organizer.playlist_recording(track) if best_depth else None
@@ -1279,12 +1281,18 @@ class DownloadEngine:
                 )
 
         # 2. Fetch lyrics once (before download, non-blocking)
-        self._fetch_lyrics_if_needed(track)
+        if self.cfg.fetch_lyrics and self.lyrics:
+            watch.run("lyrics", self._fetch_lyrics_if_needed, track)
+        watch.progress()
+        deferred = self._deferred_sources.get(track_index)
+        def resolve(excluded):
+            answer = self.resolver.resolve(track, excluded_adapters=excluded)
+            return answer, self.resolver.last_resolve_report()
 
         excluded_adapters: set[str] = set()
         # Adapters that were rate-limited get a second chance after all other
         # sources are exhausted (rate limit may have cleared by then).
-        rate_limited_adapters: set[str] = set()
+        rate_limited_adapters: set[str] = {deferred} if deferred else set()
         # Once an adapter has been given its second chance, permanently exclude it.
         rate_limited_retried: set[str] = set()
         last_error: Optional[str] = None
@@ -1298,13 +1306,14 @@ class DownloadEngine:
 
         while True:
             # 3. Resolve — skip both permanently-excluded and currently rate-limited adapters.
+            watch.check("source selection")
             all_excluded = excluded_adapters | rate_limited_adapters
             # A prefetched answer is valid only while nothing is excluded — i.e.
             # the first attempt. Once a source has failed and been excluded, the
             # precomputed result may well be the one that just failed, so every
             # later iteration resolves fresh. Popping makes it single-use, so a
             # retry that leaves the excluded set empty still resolves fresh.
-            prefetched = self._take_prefetched(track_index) if not all_excluded else None
+            prefetched = self._take_prefetched(track_index) if not all_excluded and track_index not in self._deferred_sources else None
             if prefetched is not None:
                 # The report was captured in the prefetch thread. It has to be
                 # carried with the resolution because last_resolve_report() is
@@ -1312,8 +1321,7 @@ class DownloadEngine:
                 # which never ran a search and is empty.
                 resolution, resolve_report = prefetched
             else:
-                resolution = self.resolver.resolve(track, excluded_adapters=all_excluded)
-                resolve_report = self.resolver.last_resolve_report()
+                resolution, resolve_report = watch.run("source search", resolve, all_excluded)
             # Merge this cycle's search outcomes (no-match / search-error / found)
             # into the running chain. Excluded adapters aren't re-searched, so a
             # prior download-failure reason for them is preserved; the selected
@@ -1386,6 +1394,8 @@ class DownloadEngine:
                 )
 
             result, adapter = resolution
+            if not attempted_sources:
+                watch.progress()
             # Track if we ended up using a lossy source in lossless-prefer mode
             # (so we can emit a post-download warning). The resolver already handles
             # the "prefer lossless, fall back to lossy as last resort" logic.
@@ -1471,7 +1481,7 @@ class DownloadEngine:
                             f"  \U0001f501 [Retry {attempt}] [{track_index}/{track_total}] {track.title} ({source_quality})"
                         )
                     advertised_depth = result.bit_depth
-                    candidate_path = adapter.download(result, output_base)
+                    candidate_path = watch.transfer(adapter, result, output_base)
                     if best_depth and self.transcoder._is_lossy(candidate_path):
                         raise ValueError("Refusing a lossy substitute for a lossless track")
                     # Probe actual duration before transcoding — used as the
@@ -1500,7 +1510,7 @@ class DownloadEngine:
                             track.title,
                         )
                         try:
-                            candidate_path = self.transcoder.convert(
+                            candidate_path = watch.run("conversion", self.transcoder.convert,
                                 candidate_path, self.cfg.output_format,
                                 allow_lossy_reencode=self._source_is_lossy_only(adapter),
                                 max_source_kbps=source_lossy_kbps,
@@ -1545,7 +1555,7 @@ class DownloadEngine:
                         )
                     if best_depth:
                         samples = []
-                        actual_depth = verified_depth(candidate_path, track.duration_ms, self.cfg.output_format, samples)
+                        actual_depth = watch.run("audio validation", verified_depth, candidate_path, track.duration_ms, self.cfg.output_format, samples)
                     # Quality verification: if the adapter claimed 24-bit hi-res but
                     # the actual file is 16-bit, discard and try the next source.
                     # Amazon in particular hardcodes bit_depth=24 in search results
@@ -1584,7 +1594,11 @@ class DownloadEngine:
                             self._discard_file(candidate_path)
                             raise RuntimeError(f"[{adapter.name}] {verify_reason}")
                     file_path = candidate_path
+                    watch.progress()
                     break
+                except TrackStalled:
+                    self._cleanup_failed_attempt(output_base, _attempt_snapshot)
+                    raise
                 except Exception as e:
                     if _is_mount_lost_error(e):
                         self._signal_output_lost(e)
@@ -1678,15 +1692,18 @@ class DownloadEngine:
             if file_path:
                 if best_depth:
                     from antra.core.audio_features import analyze
-                    analysis = scope.enter_context(ThreadPoolExecutor(max_workers=1)).submit(analyze, samples[0], track)
+                    analysis = background(analyze, samples[0], track)
                 # 4. Enrich metadata from winning adapter + free APIs + lyrics + art
                 pre_enrich_snapshot = self._metadata_debug_snapshot(track)
                 try:
                     from antra.core.metadata_enricher import MetadataEnricher
-                    MetadataEnricher.enrich(track, result, fetch_lyrics=self.cfg.fetch_lyrics and not self.lyrics)
+                    watch.run("metadata", MetadataEnricher.enrich, track, result,
+                              fetch_lyrics=self.cfg.fetch_lyrics and not self.lyrics)
+                except TrackStalled:
+                    raise
                 except Exception:
-                    self._enrich_track_metadata_if_needed(track)
-                    self._enrich_genres_if_needed(track)
+                    watch.run("metadata", self._enrich_track_metadata_if_needed, track)
+                    watch.run("genres", self._enrich_genres_if_needed, track)
                 self._log_pre_tag_metadata_diagnostics(
                     track,
                     result,
@@ -1709,8 +1726,12 @@ class DownloadEngine:
                 # it is None (the catalogue wins), so without this a fallback
                 # to a clean master would still be tagged explicit.
                 if best_depth:
-                    analysis.result()
-                tag_ok = self.tagger.tag(
+                    watch.await_result(analysis, "audio analysis")
+                watch.progress()
+                tag = self.tagger.tag
+                if best_depth:
+                    tag = lambda *args, **kwargs: watch.run("tagging", self.tagger.tag, *args, **kwargs)
+                tag_ok = tag(
                     file_path,
                     track,
                     delivered_explicit=getattr(result, "is_explicit", None),
@@ -2016,11 +2037,8 @@ class DownloadEngine:
             self._prefetch_inflight = 0
 
         counter = [start]
-        self._prefetch_pool = ThreadPoolExecutor(
-            max_workers=threads, thread_name_prefix="antra-prefetch"
-        )
         for _ in range(threads):
-            self._prefetch_pool.submit(self._prefetch_worker, tracks, counter, lookahead)
+            background(self._prefetch_worker, tracks, counter, lookahead)
         logger.info(
             f"  [PREFETCH]  Resolving ahead on {threads} thread(s), "
             f"queue depth {lookahead} — download slots stay busy."
@@ -2028,11 +2046,6 @@ class DownloadEngine:
 
     def _stop_prefetch(self) -> None:
         self._prefetch_stop.set()
-        pool, self._prefetch_pool = self._prefetch_pool, None
-        if pool is not None:
-            # Do not block on in-flight resolves: a mirror search can sit on a
-            # long timeout, and the user cancelling must not wait for it.
-            pool.shutdown(wait=False)
         with self._prefetch_lock:
             self._prefetched.clear()
 
@@ -2348,6 +2361,8 @@ class DownloadEngine:
         # results[i] will hold the DownloadResult for tracks[i]
         results: list[Optional[DownloadResult]] = [None] * total
 
+        self._deferred_sources = {}
+
         def _worker(index: int, track: TrackMetadata) -> tuple[int, DownloadResult]:
             # Abort immediately if the output filesystem was lost by a previous worker.
             if self._output_lost.is_set():
@@ -2371,7 +2386,23 @@ class DownloadEngine:
                 track_index=index + 1,
                 track_total=total,
             )
-            return index, self.download_track(track, track_index=index + 1, track_total=total)
+            try:
+                return index, self.download_track(track, track_index=index + 1, track_total=total)
+            except TrackStalled as exc:
+                if self.controller and self.controller.is_cancelled():
+                    return index, DownloadResult(track=track, status=DownloadStatus.CANCELLED)
+                if index + 1 not in self._deferred_sources:
+                    message = f"{track.title}: {exc}. Moving to the end for one retry."
+                    logger.warning(message)
+                    self._emit(EngineEventType.TRACK_DEFERRED, track=track, track_index=index + 1,
+                               track_total=total, message=message)
+                    raise
+                message = f"{exc} on the final retry. Retry manually when ready."
+                self.organizer.mark_failed(track, message)
+                self._emit(EngineEventType.TRACK_FAILED, track=track, track_index=index + 1,
+                           track_total=total, error=message, source=exc.source)
+                return index, DownloadResult(track=track, status=DownloadStatus.FAILED,
+                                             error_message=message, attempt_count=2)
 
         workers = max(1, self.cfg.max_workers)
         # Resolve ahead of the downloaders so a worker's slot is spent moving
@@ -2383,38 +2414,54 @@ class DownloadEngine:
         self._start_prefetch(tracks)
         try:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {pool.submit(_worker, i, track): i for i, track in enumerate(tracks)}
-                for future in as_completed(futures):
-                    if self.controller and self.controller.is_cancelled():
-                        self._stop_prefetch()
-                        pool.shutdown(wait=False, cancel_futures=True)
-                        break
-                    try:
-                        idx, result = future.result()
-                        results[idx] = result
-                        if stream:
-                            writer.send([result])
-                    except OSError as e:
-                        idx = futures[future]
-                        if _is_mount_lost_error(e):
-                            self._signal_output_lost(e)
-                        results[idx] = DownloadResult(
-                            track=tracks[idx],
-                            status=DownloadStatus.FAILED,
-                            error_message=(
-                                self._output_lost_message
-                                if self._output_lost.is_set()
-                                else str(e)
-                            ),
-                        )
-                    except Exception as e:
-                        idx = futures[future]
-                        logger.warning(f"Worker for track {idx + 1} raised unexpectedly: {e}")
-                        results[idx] = DownloadResult(
-                            track=tracks[idx],
-                            status=DownloadStatus.FAILED,
-                            error_message=str(e),
-                        )
+                indices = range(total)
+                for pass_number in range(2):
+                    if pass_number:
+                        if not self._deferred_sources or self._output_lost.is_set() or (
+                                self.controller and self.controller.is_cancelled()):
+                            break
+                        indices = sorted(i - 1 for i in self._deferred_sources)
+                        # Late metadata callbacks retain their old object. Retry
+                        # from a separate copy with the same row ID and position.
+                        tracks = list(tracks)
+                        for i in indices:
+                            tracks[i] = deepcopy(tracks[i])
+                        logger.info("Retrying %d deferred track(s)", len(indices))
+                    futures = {pool.submit(_worker, i, tracks[i]): i for i in indices}
+                    for future in as_completed(futures):
+                        if self.controller and self.controller.is_cancelled():
+                            self._stop_prefetch()
+                            pool.shutdown(wait=False, cancel_futures=True)
+                            break
+                        try:
+                            idx, result = future.result()
+                            results[idx] = result
+                            if stream:
+                                writer.send([result])
+                        except TrackStalled as exc:
+                            idx = futures[future]
+                            self._deferred_sources[idx + 1] = exc.source
+                        except OSError as e:
+                            idx = futures[future]
+                            if _is_mount_lost_error(e):
+                                self._signal_output_lost(e)
+                            results[idx] = DownloadResult(
+                                track=tracks[idx],
+                                status=DownloadStatus.FAILED,
+                                error_message=(
+                                    self._output_lost_message
+                                    if self._output_lost.is_set()
+                                    else str(e)
+                                ),
+                            )
+                        except Exception as e:
+                            idx = futures[future]
+                            logger.warning(f"Worker for track {idx + 1} raised unexpectedly: {e}")
+                            results[idx] = DownloadResult(
+                                track=tracks[idx],
+                                status=DownloadStatus.FAILED,
+                                error_message=str(e),
+                            )
         finally:
             self._stop_prefetch()
             if stream:

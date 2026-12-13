@@ -43,6 +43,18 @@ export const agentEvents = {
     if (!filename?.replaceAll('\\', '/').endsWith('/src/App.svelte')) return
     const hook = 'EventsOn("backend-event", handleEvent);'
     if (!content.includes(hook)) throw new Error('Antra event registration hook missing')
-    return { code: content.replace(hook, hook + listener) }
+    const start = "if (name === 'track_started') {"
+    if (!content.includes(start)) throw new Error('Missing track event handler')
+    const deferred = `if (name === 'track_deferred') {
+        clearTrackInterval(trackKey);
+        addLog('warning', data.message);
+        updateActiveTrack(trackKey, {
+          mode: 'status', progress: undefined, text: 'Stalled · Retry queued',
+          status: 'resolving', retrying: false, error: undefined
+        });
+        return;
+      }
+      `
+    return { code: content.replace(hook, hook + listener).replace(start, deferred + start) }
   }
 }

@@ -17,6 +17,7 @@ class EngineEventType(Enum):
     TRACK_RESOLVED = "track_resolved"
     TRACK_DOWNLOAD_ATTEMPT = "track_download_attempt"
     TRACK_COMPLETED = "track_completed"
+    TRACK_DEFERRED = "track_deferred"
     TRACK_FAILED = "track_failed"
     # Job-level advisory shown to the user; carries `message` only.
     NOTICE = "notice"

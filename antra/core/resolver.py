@@ -20,6 +20,7 @@ from collections import defaultdict
 from typing import Optional
 
 from antra.core.models import TrackMetadata, SearchResult
+from antra.core.track_watch import background
 from antra.sources.base import BaseSourceAdapter, RateLimitedError
 from antra.utils.matching import duration_close, version_mismatch
 
@@ -125,9 +126,8 @@ class SourceResolver:
         # shared across parallel download workers; each resolve() resets its own.
         self._report_tls = threading.local()
         # Mirror searches are network-bound and independent; see resolve().
-        self._search_pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=16, thread_name_prefix="antra-search"
-        )
+        # A stuck request must not block interpreter shutdown after the job.
+        self._search_slots = threading.BoundedSemaphore(16)
         # adapter_name → epoch time until which the adapter is rate-limited
         self._rate_limited_until: dict[str, float] = {}
         self._rate_limit_lock = threading.Lock()
@@ -1187,12 +1187,16 @@ class SourceResolver:
                 return False
             return True
 
+        def bounded_search(adapter):
+            with self._search_slots:
+                return adapter.search(track)
+
         def _search(a: BaseSourceAdapter):
             if self._is_quality_aware_mode() and _parallel_ok(a):
                 if not _futs:
                     for other in resolve_order:
                         if _parallel_ok(other):
-                            _futs[other.name] = self._search_pool.submit(other.search, track)
+                            _futs[other.name] = background(bounded_search, other)
                 fut = _futs.get(a.name)
                 if fut is not None:
                     # Once we hold a lossless candidate, a mirror that is still silent

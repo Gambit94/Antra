@@ -14,6 +14,7 @@ from antra.sources.base import BaseSourceAdapter
 from antra.utils.organizer import LibraryOrganizer
 from antra.utils.runtime import get_ffmpeg_exe
 from tools.test_source_order import SourceOrder  # Include offline comparisons in desktop CI.
+from tools.test_track_watch import WatchTests
 
 
 class Mirror(BaseSourceAdapter):
@@ -217,3 +218,28 @@ class BestDepth(unittest.TestCase):
         self.check_result(engine.download_track(song()), 16)
         self.assertEqual(engine.download_track(song()).status, DownloadStatus.SKIPPED)
         self.assertEqual(src.calls, 2)
+
+    def test_stalled_transfer_retries_other_provider(self):
+        import threading
+        direct = Mirror("tidal", 24, self.data[24])
+        alternate = Mirror("qobuz", 24, self.data[24])
+        engine = self.engine(direct, alternate)
+        stalled = threading.Event()
+        self.addCleanup(stalled.set)
+        def hang(result, base):
+            direct.calls += 1
+            stalled.wait(8)
+            raise RuntimeError("late response")
+        direct.download = hang
+        original = engine.download_track
+        def attempt(*args, **kwargs):
+            if direct.calls:
+                return original(*args, **kwargs)
+            with patch("antra.core.track_watch.IDLE_SECONDS", 0.5):
+                return original(*args, **kwargs)
+        engine.download_track = attempt
+        with patch("antra.core.release_tags.release_jobs", return_value={}), patch("antra.core.beets_register.BeetsWriter"):
+            row = engine.download_playlist([song()])[0]
+        self.check_result(row, 24)
+        self.assertEqual(row.source_used, "qobuz")
+        self.assertEqual((direct.calls, alternate.calls), (1,1))
