@@ -1,4 +1,20 @@
 {
+  "quick": {
+    "sources": "Sources",
+    "enable": "Enable all",
+    "off": "Off",
+    "label": "Download providers",
+    "progress": "Download activity",
+    "fallback": "Fallback when primary sources have no match",
+    "saving_error": "Could not save providers. Your previous selection is still active.",
+    "low": "Storage low · Free at least 5 GiB on the music drive, then resume. Your remaining releases are saved.",
+    "pause": "Queue paused. Free at least 5 GiB on the music volume and resume.",
+    "preparing": "Preparing",
+    "elapsed": "{n}s since update",
+    "space": "{n} GiB free",
+    "counts": "{saved} saved · {skipped} existing · {retries} deferred · {uncertain} unconfirmed checks",
+    "slow": "Last slow source · {provider}"
+  },
   "account": {
     "amazon_connected": "Amazon Music connected.",
     "amazon_ended": "Amazon Music login ended unexpectedly.",

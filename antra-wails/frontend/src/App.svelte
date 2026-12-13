@@ -1506,7 +1506,7 @@
       await SaveConfig(config);
     } catch (error) {
       setDownloadSources(previous);
-      providerWarning = 'Could not save providers. Your previous selection is still active.';
+      providerWarning = tr('quick.saving_error');
     } finally {
       savingProviders = false;
     }
@@ -2660,7 +2660,7 @@
 
   function handleEvent(payload: any) {
     if (payload.type === 'queue_job_started') {
-      activity = { phase: 'Preparing', at: Date.now(), retries: 0, saved: 0, skipped: 0, uncertain: 0 };
+      activity = { phase: tr('quick.preparing'), at: Date.now(), retries: 0, saved: 0, skipped: 0, uncertain: 0 };
     }
     if (payload.type === 'queue_metrics') {
       if (payload.phase) {
@@ -2800,7 +2800,7 @@
       Object.keys(activeTracks).forEach(clearTrackInterval);
       if (payload.status === 'storage') {
         activity.low = true;
-        addLog('warning', 'Queue paused. Free at least 5 GiB on the music volume and resume.');
+        addLog('warning', tr('quick.pause'));
         return;
       }
       if (payload.status === 'cancelled') {
@@ -5225,33 +5225,33 @@
           </ul>
         </details>
       {/if}
-      <div class="quick-providers" role="group" aria-label="Download providers">
-        <strong>Sources</strong>
+      <div class="quick-providers" role="group" aria-label={$t('quick.label')}>
+        <strong>{$t('quick.sources')}</strong>
         {#each downloadSourceOptions.slice(1) as src}
           <button type="button" class="format-pill" class:active={activeProviders.includes(src.value)}
             aria-pressed={activeProviders.includes(src.value)}
             disabled={savingProviders || (activeProviders.length === 1 && activeProviders.includes(src.value))}
-            title={src.value === 'amazon' ? 'Fallback when primary sources have no match' : src.label}
+            title={src.value === 'amazon' ? $t('quick.fallback') : src.label}
             on:click={() => quickProvider(src.value)}>
             {#if src.icon}<img src={src.icon} alt="" width="15" height="15" />{/if}
-            {src.label} {activeProviders.includes(src.value) ? '✓' : 'Off'}
+            {src.label} {activeProviders.includes(src.value) ? '✓' : $t('quick.off')}
           </button>
         {/each}
-        <button class="format-pill" disabled={savingProviders} on:click={() => quickProvider('auto')}>Enable all</button>
+        <button class="format-pill" disabled={savingProviders} on:click={() => quickProvider('auto')}>{$t('quick.enable')}</button>
       </div>
       {#if providerWarning}<small role="alert">{providerWarning}</small>{/if}
       {#if activity.low}
-        <div class="queue-panel queue-panel-attn" role="alert">Storage low · Free at least 5 GiB on the music drive, then resume. Your remaining releases are saved.</div>
+        <div class="queue-panel queue-panel-attn" role="alert">{$t('quick.low')}</div>
       {:else if isDownloading && activity.phase}
-        <div class="queue-panel" aria-label="Download activity">
+        <div class="queue-panel" aria-label={$t('quick.progress')}>
           <div class="queue-head" style="flex-wrap:wrap; gap:.6rem">
             <strong style="text-transform:capitalize">{activity.phase} {activity.provider || ''}</strong>
             {#if activity.speed && activityClock - activity.at < 3000}<span>{(activity.speed / 1048576).toFixed(1)} MiB/s</span>{/if}
-            <span>{Math.max(0, Math.floor((activityClock - activity.at)/1000))}s since update</span>
-            {#if activity.free != null}<span>{(activity.free / 1073741824).toFixed(1)} GiB free</span>{/if}
+            <span>{$t('quick.elapsed', {n: Math.max(0, Math.floor((activityClock - activity.at)/1000))})}</span>
+            {#if activity.free != null}<span>{$t('quick.space', {n: (activity.free / 1073741824).toFixed(1)})}</span>{/if}
           </div>
-          <small>{activity.saved} saved · {activity.skipped} existing · {activity.retries} deferred · {activity.uncertain} unconfirmed checks</small>
-          {#if activity.slow}<small> · Last slow source: {activity.slow}</small>{/if}
+          <small>{$t('quick.counts', activity)}</small>
+          {#if activity.slow}<small> · {$t('quick.slow', {provider: activity.slow})}</small>{/if}
           {#if activity.reason}<div><small>{activity.reason}</small></div>{/if}
         </div>
       {/if}
